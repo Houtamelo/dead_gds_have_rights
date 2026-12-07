@@ -122,8 +122,12 @@ where
         }
     }
 
+    #[allow(clippy::manual_map)] // No map(): fn pointers + closures don't forward #[track_caller] -> panic location would point here.
     fn from_godot(via: Self::Via) -> Self {
-        via.map(T::from_godot)
+        match via {
+            Some(via) => Some(T::from_godot(via)),
+            None => None,
+        }
     }
 
     fn try_from_variant(variant: &Variant) -> Result<Self, ConvertError> {
@@ -139,14 +143,6 @@ where
 
         let value = T::try_from_variant(variant)?;
         Ok(Some(value))
-    }
-
-    fn from_variant(variant: &Variant) -> Self {
-        if variant.is_nil() {
-            return None;
-        }
-
-        Some(T::from_variant(variant))
     }
 }
 
@@ -245,6 +241,8 @@ macro_rules! impl_godot_scalar {
 
         // For integer types, we can validate the conversion.
         impl Element for $T {
+            const USE_GODOT_DEFAULT: bool = true;
+
             fn debug_validate_elements(array: &Array<Self>) -> Result<(), ConvertError> {
                 array.debug_validate_int_elements()
             }
@@ -274,7 +272,9 @@ macro_rules! impl_godot_scalar {
         }
 
         // For f32, conversion from f64 is lossy but will always succeed. Thus no debug validation needed.
-        impl Element for $T {}
+        impl Element for $T {
+            const USE_GODOT_DEFAULT: bool = true;
+        }
 
         impl_godot_scalar!(@shared_traits; $T);
     };

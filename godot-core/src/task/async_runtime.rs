@@ -6,6 +6,7 @@
  */
 
 use std::cell::RefCell;
+use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
@@ -13,10 +14,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, LocalKey, ThreadId};
+use std::thread::{LocalKey, ThreadId};
 
 use crate::builtin::{Callable, Variant};
 use crate::private::handle_panic;
+use crate::sys;
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // Public interface
@@ -163,7 +165,7 @@ pub fn spawn(future: impl Future<Output = ()> + 'static) -> TaskHandle {
         let godot_waker = Arc::new(GodotWaker::new(
             task_handle.index,
             task_handle.id,
-            thread::current().id(),
+            sys::current_thread_id(),
         ));
 
         (task_handle, godot_waker)
@@ -288,11 +290,11 @@ pub(crate) fn is_engine_exiting() -> bool {
         }
     }
 
-    #[cfg(since_api = "4.5")]
+    #[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
     false
 }
 
-#[cfg(feature = "trace")]
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
 mod itest_only {
     use super::*;
 
@@ -319,7 +321,7 @@ mod itest_only {
         }
     }
 }
-#[cfg(feature = "trace")]
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
 pub use itest_only::*;
 
 /// The current state of a future inside the async runtime.
@@ -404,9 +406,10 @@ impl<T> FutureSlot<T> {
 /// The storage for the pending tasks of the async runtime.
 #[derive(Default)]
 struct AsyncRuntime {
+    /// Type-erased futures: boxed to allow `dyn`, pinned so they can be polled in place, and yielding `()` as tasks are detached.
     tasks: Vec<FutureSlot<Pin<Box<dyn Future<Output = ()>>>>>,
     next_task_id: u64,
-    #[cfg(feature = "trace")]
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     panicked_tasks: std::collections::HashSet<u64>,
 }
 
@@ -416,7 +419,7 @@ impl AsyncRuntime {
             // We only create a new async runtime inside a thread_local, which has lazy initialization on first use.
             tasks: Vec::with_capacity(16),
             next_task_id: 0,
-            #[cfg(feature = "trace")]
+            #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
             panicked_tasks: std::collections::HashSet::default(),
         }
     }
@@ -433,8 +436,8 @@ impl AsyncRuntime {
     /// First, a linear search is performed to locate an already existing but currently unoccupied slot in the task buffer. If there is no
     /// free slot, a new slot is added which may grow the underlying [`Vec`].
     ///
-    /// The future storage always starts out with a capacity of 10 tasks.
-    fn add_task<F: Future<Output = ()> + 'static>(&mut self, future: F) -> TaskHandle {
+    /// The future storage always starts out with a capacity of 10 tasks. The future itself is type-erased; see `tasks` field.
+    fn add_task(&mut self, future: Pin<Box<dyn Future<Output = ()>>>) -> TaskHandle {
         let id = self.next_id();
         let index_slot = self
             .tasks
@@ -443,15 +446,13 @@ impl AsyncRuntime {
             .enumerate()
             .find(|(_, slot)| slot.is_empty());
 
-        let boxed = Box::pin(future);
-
         let index = match index_slot {
             Some((index, slot)) => {
-                *slot = FutureSlot::pending(id, boxed);
+                *slot = FutureSlot::pending(id, future);
                 index
             }
             None => {
-                self.tasks.push(FutureSlot::pending(id, boxed));
+                self.tasks.push(FutureSlot::pending(id, future));
                 self.tasks.len() - 1
             }
         };
@@ -491,7 +492,7 @@ impl AsyncRuntime {
     /// Track that a future caused a panic.
     ///
     /// This is only available for itest.
-    #[cfg(feature = "trace")]
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     fn track_panic(&mut self, task_id: u64) {
         self.panicked_tasks.insert(task_id);
     }
@@ -525,7 +526,7 @@ impl WithRuntime for LocalKey<RefCell<Option<AsyncRuntime>>> {
 /// # Panics
 /// - If called from a thread other than the main-thread.
 fn poll_future(godot_waker: Arc<GodotWaker>) {
-    let current_thread = thread::current().id();
+    let current_thread = sys::current_thread_id();
 
     assert_eq!(
         godot_waker.thread_id, current_thread,
@@ -558,7 +559,9 @@ fn poll_future(godot_waker: Arc<GodotWaker>) {
         return;
     };
 
-    let error_context = || format!("async task #{}", godot_waker.task_id);
+    let error_context = AsyncTaskErrorContext {
+        task_id: godot_waker.task_id,
+    };
 
     // If Future::poll() panics, the future is immediately dropped and cannot be accessed again,
     // thus any state that may not have been unwind-safe cannot be observed later.
@@ -566,17 +569,17 @@ fn poll_future(godot_waker: Arc<GodotWaker>) {
 
     // Snapshot the bind-guard count before polling. Any guards held by the caller of spawn() (not
     // the future itself) are already counted here and must not be treated as a violation.
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     let bind_guard_baseline = await_point_read();
 
-    let panic_result = handle_panic(error_context, move || {
+    let panic_result = handle_panic(&error_context, move || {
         (future.as_mut().poll(&mut ctx), future)
     });
 
     let Ok((poll_result, future)) = panic_result else {
         // Polling the future caused a panic. The task state has to be cleaned up and we want track the panic if the trace feature is enabled.
         ASYNC_RUNTIME.with_runtime_mut(|rt| {
-            #[cfg(feature = "trace")]
+            #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
             rt.track_panic(godot_waker.task_id);
             rt.clear_task(godot_waker.runtime_index);
         });
@@ -591,7 +594,7 @@ fn poll_future(godot_waker: Arc<GodotWaker>) {
             // A bind guard that outlives the suspension point will prevent any re-entrant access to
             // the object (e.g. from process()), causing a panic or double-panic abort. Warn once so
             // the developer sees it at the suspension site rather than at the conflicting access.
-            #[cfg(safeguards_strict)]
+            #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
             if await_point_read() > bind_guard_baseline {
                 crate::sys::defer_startup_warn!(
                     once;
@@ -607,6 +610,16 @@ fn poll_future(godot_waker: Arc<GodotWaker>) {
         // Future has resolved, so we remove it from the runtime.
         Poll::Ready(()) => rt.clear_task(godot_waker.runtime_index),
     });
+}
+
+struct AsyncTaskErrorContext {
+    task_id: u64,
+}
+
+impl fmt::Display for AsyncTaskErrorContext {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "async task #{}", self.task_id)
+    }
 }
 
 /// Implementation of a [`Waker`] to poll futures with the engine.
@@ -640,10 +653,10 @@ impl Wake for GodotWaker {
             f
         }
 
-        #[cfg(not(feature = "experimental-threads"))]
+        #[cfg(not(feature = "experimental-threads"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "experimental-threads"))))]
         let create_callable = Callable::from_fn;
 
-        #[cfg(feature = "experimental-threads")]
+        #[cfg(feature = "experimental-threads")] #[cfg_attr(published_docs, doc(cfg(feature = "experimental-threads")))]
         let create_callable = Callable::from_sync_fn;
 
         let callable = create_callable(
@@ -662,7 +675,7 @@ impl Wake for GodotWaker {
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // Bind guard tracking for cross-await detection. No-op for safeguard level < strict.
 
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 thread_local! {
     /// Counts live `GdRef`/`GdMut` bind guards on the current thread.
     static AWAIT_POINT_GUARD_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -670,20 +683,20 @@ thread_local! {
 
 /// Increment the live bind-guard counter. Called from `GdRef`/`GdMut` constructors.
 pub(crate) fn await_point_inc() {
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     AWAIT_POINT_GUARD_COUNT.set(AWAIT_POINT_GUARD_COUNT.get() + 1);
 }
 
 /// Decrement the live bind-guard counter. Called from `GdRef`/`GdMut` `Drop` impls.
 pub(crate) fn await_point_dec() {
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     AWAIT_POINT_GUARD_COUNT.with(|c| {
         debug_assert!(c.get() > 0, "bind guard count underflow");
         c.set(c.get().saturating_sub(1));
     });
 }
 
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 fn await_point_read() -> u32 {
     AWAIT_POINT_GUARD_COUNT.get()
 }

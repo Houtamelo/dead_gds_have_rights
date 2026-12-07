@@ -11,9 +11,11 @@ use std::fmt;
 use godot_ffi as sys;
 use sys::{ExtVariantType, GodotFfi, ffi_methods};
 
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
+use crate::builtin::inner;
 use crate::builtin::math::{FloatExt, GlamConv, GlamType};
 use crate::builtin::vectors::Vector3Axis;
-use crate::builtin::{Basis, RVec3, Vector2, Vector3i, inner, real};
+use crate::builtin::{Basis, RVec3, Vector2, Vector3i, real};
 
 /// Vector used for 3D math using floating point coordinates.
 ///
@@ -45,7 +47,7 @@ use crate::builtin::{Basis, RVec3, Vector2, Vector3i, inner, real};
 /// | 3D        | **`Vector3`**                        | [`Vector3i`][crate::builtin::Vector3i] |
 /// | 4D        | [`Vector4`][crate::builtin::Vector4] | [`Vector4i`][crate::builtin::Vector4i] |
 ///
-/// <br>You can convert to `Vector3i` using [`cast_int()`][Self::cast_int].
+/// <br>You can convert to `Vector3i` using [`to_vector3i()`][Self::to_vector3i].
 ///
 /// # Godot docs
 ///
@@ -93,6 +95,7 @@ impl_vector_fns!(Vector3, RVec3, real, (x, y, z));
 
 /// # Specialized `Vector3` functions
 impl Vector3 {
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     #[doc(hidden)]
     #[inline]
     pub fn as_inner(&self) -> inner::InnerVector3<'_> {
@@ -235,7 +238,7 @@ impl Vector3 {
     }
 }
 
-impl_float_vector_fns!(Vector3, Vector3i, (x, y, z));
+impl_float_vector_fns!(Vector3, Vector3i, to_vector3i, (x, y, z));
 impl_vector3x_fns!(Vector3, Vector2, real);
 impl_vector2_vector3_fns!(Vector3, (x, y, z));
 impl_vector3_vector4_fns!(Vector3, (x, y, z));
@@ -271,7 +274,7 @@ impl GlamType for RVec3 {
     }
 }
 
-#[cfg(not(feature = "double-precision"))]
+#[cfg(not(feature = "double-precision"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "double-precision"))))]
 impl GlamType for glam::Vec3A {
     type Mapped = Vector3;
 
@@ -288,7 +291,7 @@ impl GlamConv for Vector3 {
     type Glam = RVec3;
 }
 
-#[cfg(test)]
+#[cfg(test)] #[cfg_attr(published_docs, doc(cfg(test)))]
 mod test {
     use super::*;
     use crate::builtin::math::assert_eq_approx;
@@ -404,7 +407,7 @@ mod test {
         assert_eq_approx!(sum_refs, Vector3::new(12.0, 15.0, 18.0));
     }
 
-    #[cfg(feature = "serde")]
+    #[cfg(feature = "serde")] #[cfg_attr(published_docs, doc(cfg(feature = "serde")))]
     #[test]
     fn serde_roundtrip() {
         let vector = Vector3::default();

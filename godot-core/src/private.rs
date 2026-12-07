@@ -6,9 +6,11 @@
  */
 
 use std::cell::Cell;
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 use std::cell::RefCell;
+use std::fmt::Display;
 use std::io::Write;
+use std::mem;
 use std::sync::atomic;
 
 use crate::global::godot_error;
@@ -22,16 +24,18 @@ use crate::{classes, sys};
 
 mod reexport_pub {
     pub use crate::arg_into_owned;
-    #[cfg(all(since_api = "4.3", feature = "register-docs"))]
+    pub use crate::classes::SingletonCache;
+    #[cfg(all(since_api = "4.3", feature = "register-docs"))] #[cfg_attr(published_docs, doc(cfg(all(since_api = "4.3", feature = "register-docs"))))]
     pub use crate::docs::{DocsItem, DocsShard, InherentImplDocs, StructDocs};
     pub use crate::r#gen::classes::class_macros;
     pub use crate::r#gen::virtuals; // virtual fn names, hashes, signatures
     pub use crate::meta::private_reexport::*;
-    #[cfg(feature = "trace")]
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     pub use crate::meta::{CowArg, FfiArg, trace};
     pub use crate::obj::rpc::priv_re_export::*;
     pub use crate::obj::rtti::ObjectRtti;
     pub use crate::registry::callbacks;
+    pub use crate::registry::reg_validation::validate_signal;
     pub use crate::registry::shard::{
         ClassShard, DynTraitImpl, ErasedDynGd, ErasedRegisterFn, ITraitImpl, InherentImpl,
         ShardItem, Struct,
@@ -39,7 +43,7 @@ mod reexport_pub {
     pub use crate::signal::priv_re_export::*;
     pub use crate::storage::{
         IntoVirtualMethodReceiver, RecvGdSelf, RecvMut, RecvRef, Storage, VirtualMethodReceiver,
-        as_storage,
+        as_storage, as_weak_storage,
     };
     pub use crate::sys::out;
 }
@@ -63,7 +67,7 @@ sys::atomic_enum! {
 static ERROR_PRINT_LEVEL: sys::AtomicEnum<ErrorPrintLevel> = sys::AtomicEnum::default();
 
 sys::shard_registry!(pub __GODOT_SHARD_REGISTRY: ClassShard);
-#[cfg(all(since_api = "4.3", feature = "register-docs"))]
+#[cfg(all(since_api = "4.3", feature = "register-docs"))] #[cfg_attr(published_docs, doc(cfg(all(since_api = "4.3", feature = "register-docs"))))]
 sys::shard_registry!(pub __GODOT_DOCS_REGISTRY: DocsShard);
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
@@ -131,18 +135,18 @@ pub(crate) fn iterate_shards(mut visitor: impl FnMut(&ClassShard)) {
     sys::shard_foreach!(__GODOT_SHARD_REGISTRY; visitor);
 }
 
-#[cfg(all(since_api = "4.3", feature = "register-docs"))]
+#[cfg(all(since_api = "4.3", feature = "register-docs"))] #[cfg_attr(published_docs, doc(cfg(all(since_api = "4.3", feature = "register-docs"))))]
 pub(crate) fn iterate_docs_shards(mut visitor: impl FnMut(&DocsShard)) {
     sys::shard_foreach!(__GODOT_DOCS_REGISTRY; visitor);
 }
 
 #[cfg(feature = "codegen-full")] // Remove if used in other scenarios.
-pub(crate) fn find_inherent_impl(class_name: crate::meta::ClassId) -> Option<InherentImpl> {
+pub(crate) fn find_inherent_impl(class_id: crate::meta::ClassId) -> Option<InherentImpl> {
     // We do this manually instead of using `iterate_shards()` because we want to break as soon as we find a match.
     let shards = __GODOT_SHARD_REGISTRY.lock().unwrap();
 
     shards.iter().find_map(|elem| {
-        if elem.class_name == class_name
+        if elem.class_id == class_id
             && let ShardItem::InherentImpl(inherent_impl) = &elem.item
         {
             return Some(inherent_impl.clone());
@@ -183,7 +187,7 @@ pub fn auto_init<T>(l: &mut crate::obj::OnReady<T>, base: &Gd<classes::Node>) {
     l.init_auto(base);
 }
 
-#[cfg(since_api = "4.3")]
+#[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
 pub unsafe fn has_virtual_script_method(
     object_ptr: sys::GDExtensionObjectPtr,
     method_sname: sys::GDExtensionConstStringNamePtr,
@@ -198,7 +202,7 @@ pub unsafe fn has_virtual_script_method(
 pub const fn is_editor_plugin<T: crate::obj::Inherits<classes::EditorPlugin>>() {}
 
 // Starting from 4.3, Godot has "runtime classes"; this emulation is no longer needed.
-#[cfg(before_api = "4.3")]
+#[cfg(before_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.3")))]
 pub fn is_class_inactive(is_tool: bool) -> bool {
     if is_tool {
         return false;
@@ -214,7 +218,7 @@ pub fn is_class_inactive(is_tool: bool) -> bool {
 
 // Starting from 4.3, Godot has "runtime classes"; we only need to check whether editor is running.
 // Runtime classes only get placeholder instances in the editor (no Rust constructor is called). `bind()` panics if called on placeholders.
-#[cfg(since_api = "4.3")]
+#[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
 pub fn is_class_runtime(is_tool: bool) -> bool {
     if is_tool {
         return false;
@@ -285,7 +289,7 @@ pub fn format_panic_message(panic_info: &std::panic::PanicHookInfo) -> String {
 }
 
 // Macro instead of function, to avoid 1 extra frame in backtrace.
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 #[macro_export]
 macro_rules! format_backtrace {
     ($prefix:expr_2021, $backtrace:expr_2021) => {{
@@ -311,7 +315,7 @@ macro_rules! format_backtrace {
     };
 }
 
-#[cfg(not(safeguards_strict))]
+#[cfg(not(safeguards_strict))] #[cfg_attr(published_docs, doc(cfg(not(safeguards_strict))))]
 #[macro_export]
 macro_rules! format_backtrace {
     ($prefix:expr $(, $backtrace:expr)? ) => {
@@ -319,21 +323,14 @@ macro_rules! format_backtrace {
     };
 }
 
-pub fn set_gdext_hook<F>(godot_print: F)
-where
-    F: Fn() -> bool + Send + Sync + 'static,
-{
+pub fn install_godot_rust_hook() {
     std::panic::set_hook(Box::new(move |panic_info| {
         // Flush, to make sure previous Rust output (e.g. test announcement, or debug prints during app) have been printed.
         let _ignored_result = std::io::stdout().flush();
 
         let message = format_panic_message(panic_info);
-        if godot_print() {
-            // Also prints to stdout/stderr -- do not print twice.
-            godot_error!("{message}");
-        } else {
-            eprintln!("{message}");
-        }
+        // Also prints to stdout/stderr -- do not print twice.
+        godot_error!("{message}");
 
         let backtrace = format_backtrace!("panic backtrace");
         eprintln!("{backtrace}");
@@ -351,57 +348,77 @@ pub(crate) fn has_error_print_level(level: ErrorPrintLevel) -> bool {
 
 /// Internal type used to store context information for debug purposes. Debug context is stored on the thread-local
 /// ERROR_CONTEXT_STACK, which can later be used to retrieve the current context in the event of a panic. This value
-/// probably shouldn't be used directly; use ['get_gdext_panic_context()'](fetch_last_panic_context) instead.
-#[cfg(safeguards_strict)]
-struct ScopedFunctionStack {
-    functions: Vec<*const dyn Fn() -> String>,
+/// probably shouldn't be used directly; use [`fetch_last_panic_context()`] instead.
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
+struct ScopedContextStack {
+    contexts: Vec<*const dyn Display>,
 }
 
-#[cfg(safeguards_strict)]
-impl ScopedFunctionStack {
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
+impl ScopedContextStack {
     /// # Safety
-    /// Function must be removed (using [`pop_function()`](Self::pop_function)) before lifetime is invalidated.
-    unsafe fn push_function<'a, 'b>(&'a mut self, function: &'b (dyn Fn() -> String + 'b)) {
-        // SAFETY: Function has its lifetime `'b` extended to `'static` to satisfy the signature
-        // of `functions` which has an implied `'static` bound.
-        // Given function must be removed before lifetime `'b` is invalidated.
-        let function = unsafe {
-            std::mem::transmute::<
-                *const (dyn Fn() -> String + 'b),
-                *const (dyn Fn() -> String + 'static),
-            >(function)
+    /// Context must be removed (using [`Self::pop_context()`]) before lifetime is invalidated.
+    unsafe fn push_context<'a, 'b>(&'a mut self, context: &'b dyn Display) {
+        // SAFETY: Context has its lifetime `'b` extended to `'static` to satisfy the signature
+        // of `self.contexts` which has an implied `'static` bound.
+        // Given context must be removed before lifetime `'b` is invalidated.
+        let context = unsafe {
+            std::mem::transmute::<*const (dyn Display + 'b), *const (dyn Display + 'static)>(
+                context,
+            )
         };
 
-        self.functions.push(function);
+        self.contexts.push(context);
     }
 
-    fn pop_function(&mut self) {
-        self.functions.pop().expect("function stack is empty!");
+    fn pop_context(&mut self) {
+        self.contexts.pop().expect("context stack is empty!");
     }
 
     fn get_last(&self) -> Option<String> {
-        self.functions.last().cloned().map(|pointer| {
+        self.contexts.last().cloned().map(|pointer| {
             // SAFETY:
-            // Invariants provided by push_function assert that any and all functions held by ScopedFunctionStack
-            // are removed before they are invalidated; functions must always be valid.
-            unsafe { (*pointer)() }
+            // Invariants provided by push_context assert that any and all contexts held by ScopedContextStack
+            // are removed before they are invalidated; contexts must always be valid.
+            unsafe { (*pointer).to_string() }
         })
     }
 }
 
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 thread_local! {
-    static ERROR_CONTEXT_STACK: RefCell<ScopedFunctionStack> = const {
-        RefCell::new(ScopedFunctionStack { functions: Vec::new() })
+    static ERROR_CONTEXT_STACK: RefCell<ScopedContextStack> = const {
+        RefCell::new(ScopedContextStack { contexts: Vec::new() })
     }
+}
+
+/// Pushes the given context to the current thread's error context stack.
+/// # Safety
+/// Context must be removed (using [`pop_panic_context()`]) before its lifetime is invalidated.
+unsafe fn push_panic_context(error_context: &dyn Display) {
+    #[cfg(not(safeguards_strict))] #[cfg_attr(published_docs, doc(cfg(not(safeguards_strict))))]
+    let _ = error_context; // Unused in Release.
+
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
+    ERROR_CONTEXT_STACK.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        // SAFETY: caller promises to pop error_context before its lifetime is invalidated.
+        unsafe { stack.push_context(error_context) }
+    });
+}
+
+/// Pops a context from the current thread's error context stack.
+fn pop_panic_context() {
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
+    ERROR_CONTEXT_STACK.with(|cell| cell.borrow_mut().pop_context());
 }
 
 // Value may return `None`, even from panic hook, if called from a non-Godot thread.
 pub fn fetch_last_panic_context() -> Option<String> {
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     return ERROR_CONTEXT_STACK.with(|cell| cell.borrow().get_last());
 
-    #[cfg(not(safeguards_strict))]
+    #[cfg(not(safeguards_strict))] #[cfg_attr(published_docs, doc(cfg(not(safeguards_strict))))]
     None
 }
 
@@ -433,24 +450,17 @@ impl PanicPayload {
 ///
 /// In contrast to [`handle_fallible_varcall`] and [`handle_fallible_ptrcall`], this function is not intended for use in `try_` functions,
 /// where the error is propagated as a `CallError` in a global variable.
-pub fn handle_panic<E, F, R>(error_context: E, code: F) -> Result<R, PanicPayload>
+pub fn handle_panic<F, R>(error_context: &dyn Display, code: F) -> Result<R, PanicPayload>
 where
-    E: Fn() -> String,
     F: FnOnce() -> R + std::panic::UnwindSafe,
 {
-    #[cfg(not(safeguards_strict))]
-    let _ = error_context; // Unused in Release.
-
-    #[cfg(safeguards_strict)]
-    ERROR_CONTEXT_STACK.with(|cell| unsafe {
-        // SAFETY: &error_context is valid for lifetime of function, and is removed from LAST_ERROR_CONTEXT before end of function.
-        cell.borrow_mut().push_function(&error_context)
-    });
+    // SAFETY: &error_context is valid for lifetime of function, and is popped again before end of function.
+    unsafe { push_panic_context(error_context) };
 
     let result = std::panic::catch_unwind(code).map_err(PanicPayload::new);
 
-    #[cfg(safeguards_strict)]
-    ERROR_CONTEXT_STACK.with(|cell| cell.borrow_mut().pop_function());
+    pop_panic_context();
+
     result
 }
 
@@ -467,9 +477,12 @@ where
 const CALL_FAILED_STATUS: sys::GDExtensionCallErrorType = 1337;
 
 /// Invokes a function with the _varcall_ calling convention, handling both expected errors and user panics.
-pub fn handle_fallible_varcall<F, R>(
+///
+/// # Safety
+/// `out_err` must point to a live `GDExtensionCallError`. Pointer instead of `&mut` ref, to avoid potential aliasing by `code` function.
+pub unsafe fn handle_fallible_varcall<F, R>(
     call_ctx: &CallContext,
-    out_err: &mut sys::GDExtensionCallError,
+    out_err: *mut sys::GDExtensionCallError,
     code: F,
 ) where
     F: FnOnce() -> CallResult<R> + std::panic::UnwindSafe,
@@ -477,11 +490,15 @@ pub fn handle_fallible_varcall<F, R>(
     if handle_fallible_call(call_ctx, code) {
         // Use CALL_FAILED_STATUS so the GDScript VM recognizes the failure and aborts the calling function.
         // The Rust-side CallError has been stored in the thread-local, so that try_call() can retrieve it later.
-        *out_err = sys::GDExtensionCallError {
-            error: CALL_FAILED_STATUS,
-            argument: 0,
-            expected: 0,
-        };
+        //
+        // SAFETY: `out_err` is live per caller guarantee, and `code` has returned, so no other access to it is in flight.
+        unsafe {
+            *out_err = sys::GDExtensionCallError {
+                error: CALL_FAILED_STATUS,
+                argument: 0,
+                expected: 0,
+            };
+        }
     };
 }
 
@@ -493,17 +510,53 @@ where
     handle_fallible_call(call_ctx, code);
 }
 
+/// Type-erases `code` and forwards to [`handle_erased_call`], so that the panic chain is compiled once instead of once per `#[func]`.
+///
+/// Returns `true` if the call failed.
+#[inline]
+fn handle_fallible_call<F, R>(call_ctx: &CallContext, code: F) -> bool
+where
+    F: FnOnce() -> CallResult<R> + std::panic::UnwindSafe,
+{
+    let mut code = mem::ManuallyDrop::new(code);
+    let code_ptr = (&raw mut code).cast::<()>();
+
+    // SAFETY: `code` outlives the call, and `invoke_erased` reads it exactly once.
+    unsafe { handle_erased_call(call_ctx, invoke_erased::<F, R>, code_ptr) }
+}
+
+/// Invokes the fallible call stored at `data`, discarding its return value.
+///
+/// Instantiated per `#[func]`, but only as a plain `fn` pointer -- unlike `&mut dyn FnMut`, this needs neither a vtable nor drop glue, which
+/// together made up most of the binary-size cost of erasing the call.
+///
+/// # Safety
+/// `data` must point to a live `ManuallyDrop<F>` that is read exactly once.
+unsafe fn invoke_erased<F, R>(data: *mut ()) -> CallResult<()>
+where
+    F: FnOnce() -> CallResult<R>,
+{
+    // SAFETY: `data` points to a live, not-yet-read `ManuallyDrop<F>`, which has the same layout as `F`.
+    let code = unsafe { data.cast::<F>().read() };
+
+    code().map(|_| ())
+}
+
 /// Common error handling for fallible calls, handling detectable errors and user panics.
 ///
 /// Returns `true` if the call failed, `false` if it succeeded.
 ///
 /// On failure, the [`CallError`] is stored in thread-local storage for later retrieval via [`call_error_take`].
-fn handle_fallible_call<F, R>(call_ctx: &CallContext, code: F) -> bool
-where
-    F: FnOnce() -> CallResult<R> + std::panic::UnwindSafe,
-{
-    let outcome: Result<CallResult<R>, PanicPayload> =
-        handle_panic(|| format!("{call_ctx}()"), code);
+///
+/// # Safety
+/// `data` must be a valid argument for `code`, which is invoked exactly once.
+unsafe fn handle_erased_call(
+    call_ctx: &CallContext,
+    code: unsafe fn(*mut ()) -> CallResult<()>,
+    data: *mut (),
+) -> bool {
+    // SAFETY: `data` is a valid argument for `code` (caller guarantee), and `handle_panic` invokes the closure exactly once.
+    let outcome = handle_panic(call_ctx, || unsafe { code(data) });
 
     let call_error = match outcome {
         // All good.
@@ -516,6 +569,14 @@ where
         Err(panic_msg) => CallError::failed_by_user_panic(call_ctx, panic_msg),
     };
 
+    handle_call_error(call_error)
+}
+
+/// Helper for `handle_fallible_call` that does not depend on generic arguments.
+///
+/// This is a separate non-generic function to improve compilation time of `handle_fallible_call`, which may be monomorphized thousands of
+/// times while compiling the user's crate.
+fn handle_call_error(call_error: CallError) -> bool {
     // Print failed calls to Godot's console.
     //
     // OUT_CALL_DEPTH > 0 means this failure is observed during a Rust-initiated out-call (e.g. `try_call`); the caller already sees
@@ -529,7 +590,7 @@ where
     // (1)  ERROR: [panic hot-reload/rust/src/lib.rs:37]
     //      some panic message
     //      Context: MyClass::my_method
-    //       at: godot_core::private::set_gdext_hook::{{closure}} (/.../godot-core/src/private.rs:354)
+    //       at: godot_core::private::install_godot_rust_hook::{{closure}} (/.../godot-core/src/private.rs:354)
     //       GDScript backtrace (most recent call first):
     //           [0] _ready (res://script.gd:9)
     //     (backtrace disabled, run application with `RUST_BACKTRACE=1` environment variable)
@@ -558,7 +619,7 @@ pub fn rebuild_gd(object_ref: &classes::Object) -> Gd<classes::Object> {
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(test)] #[cfg_attr(published_docs, doc(cfg(test)))]
 mod tests {
     use super::{CallError, PanicPayload, call_error_store, call_error_take};
     use crate::meta::CallContext;
@@ -614,8 +675,7 @@ mod tests {
             argument: 0,
             expected: 0,
         };
-        let result =
-            CallError::check_out_varcall(&call_ctx, ok_err, &[] as &[crate::builtin::Variant], &[]);
+        let result = CallError::check_out_varcall(&call_ctx, ok_err, &[], &[]);
         assert!(result.is_ok(), "successful call must return Ok");
 
         // TLS must now be empty.
@@ -642,12 +702,7 @@ mod tests {
             argument: 2,
             expected: 3,
         };
-        let result = CallError::check_out_varcall(
-            &call_ctx,
-            godot_err,
-            &[] as &[crate::builtin::Variant],
-            &[],
-        );
+        let result = CallError::check_out_varcall(&call_ctx, godot_err, &[], &[]);
         let err = result.expect_err("must fail");
 
         // Must be a direct Godot error, not a wrapped source error.

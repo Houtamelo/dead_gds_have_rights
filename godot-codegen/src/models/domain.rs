@@ -186,6 +186,7 @@ pub struct BuiltinVariant {
     pub builtin_class: Option<BuiltinClass>,
 
     pub variant_type_ord: i32,
+    pub has_destructor: bool,
 }
 
 impl BuiltinVariant {
@@ -297,23 +298,23 @@ pub enum BuildConfiguration {
 }
 
 impl BuildConfiguration {
-    #[cfg(feature = "double-precision")]
+    #[cfg(feature = "double-precision")] #[cfg_attr(published_docs, doc(cfg(feature = "double-precision")))]
     pub fn is_applicable(self) -> bool {
         matches!(self, Self::Double32 | Self::Double64)
     }
 
-    #[cfg(not(feature = "double-precision"))]
+    #[cfg(not(feature = "double-precision"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "double-precision"))))]
     pub fn is_applicable(self) -> bool {
         matches!(self, Self::Float32 | Self::Float64)
     }
 
     // Rewrite the above using #[cfg].
-    #[cfg(feature = "double-precision")]
+    #[cfg(feature = "double-precision")] #[cfg_attr(published_docs, doc(cfg(feature = "double-precision")))]
     pub fn all_applicable() -> [BuildConfiguration; 2] {
         [BuildConfiguration::Double32, BuildConfiguration::Double64]
     }
 
-    #[cfg(not(feature = "double-precision"))]
+    #[cfg(not(feature = "double-precision"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "double-precision"))))]
     pub fn all_applicable() -> [BuildConfiguration; 2] {
         [BuildConfiguration::Float32, BuildConfiguration::Float64]
     }
@@ -571,7 +572,7 @@ pub enum FnDirection {
     /// Godot -> Rust.
     Virtual {
         // Since PR https://github.com/godotengine/godot/pull/100674, virtual methods have a compat hash, too.
-        #[cfg(since_api = "4.4")]
+        #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
         hash: u32,
     },
 
@@ -639,40 +640,18 @@ impl FnParam {
 /// Builder for constructing `FnParam` instances with configurable enum replacements and default value handling.
 pub(crate) struct FnParamBuilder {
     replacements: EnumReplacements,
-    no_defaults: bool,
 }
 
 impl FnParamBuilder {
     /// Creates a new parameter builder with default settings (no replacements, defaults enabled).
     pub fn new() -> Self {
-        Self {
-            replacements: &[],
-            no_defaults: false,
-        }
+        Self { replacements: &[] }
     }
 
     /// Configures the builder to use specific enum replacements.
     pub fn enum_replacements(mut self, replacements: EnumReplacements) -> Self {
         self.replacements = replacements;
         self
-    }
-
-    /// Configures the builder to exclude default values from generated parameters.
-    #[expect(dead_code)] // May be useful in future.
-    pub fn no_defaults(mut self) -> Self {
-        self.no_defaults = true;
-        self
-    }
-
-    /// Builds a single function parameter from the provided JSON method argument.
-    #[expect(dead_code)] // May be useful in future.
-    pub fn build_single(
-        self,
-        method_arg: &JsonMethodArg,
-        flow: FlowDirection,
-        ctx: &mut Context,
-    ) -> FnParam {
-        self.build_single_impl(method_arg, flow, ctx)
     }
 
     /// Builds a vector of function parameters from the provided JSON method arguments.
@@ -719,14 +698,10 @@ impl FnParamBuilder {
             type_
         };
 
-        let default_value = if self.no_defaults {
-            None
-        } else {
-            method_arg
-                .default_value
-                .as_ref()
-                .map(|v| conv::to_rust_expr(v, &type_))
-        };
+        let default_value = method_arg
+            .default_value
+            .as_ref()
+            .map(|v| conv::to_rust_expr(v, &type_));
 
         FnParam {
             name,
@@ -846,7 +821,7 @@ pub enum RustTy {
         tokens: TokenStream,
 
         /// Engine class name of the element type, `None` if builtin.
-        #[cfg(not(feature = "codegen-full"))]
+        #[cfg(not(feature = "codegen-full"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-full"))))]
         elem_class: Option<String>,
     },
 
@@ -855,11 +830,11 @@ pub enum RustTy {
         tokens: TokenStream,
 
         /// Engine class name for the key type, `None` if builtin.
-        #[cfg(not(feature = "codegen-full"))]
+        #[cfg(not(feature = "codegen-full"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-full"))))]
         key_class: Option<String>,
 
         /// Engine class name for the value type, `None` if builtin.
-        #[cfg(not(feature = "codegen-full"))]
+        #[cfg(not(feature = "codegen-full"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-full"))))]
         value_class: Option<String>,
     },
 

@@ -8,46 +8,50 @@
 //! Runtime checks and inspection of Godot classes.
 
 use std::fmt::Write;
+use std::sync::atomic::{AtomicPtr, AtomicU64};
 
 use crate::builtin::{GString, StringName, Variant};
+#[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
+use crate::obj::BorrowedGd;
 use crate::obj::{Bounds, EngineBitfield, Gd, GodotClass, InstanceId, RawGd, bounds};
-use crate::sys;
+use crate::{classes, init, sys};
 
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 mod strict {
     pub use crate::builtin::VariantType;
-    pub use crate::classes::{ClassDb, Object};
+    pub use crate::classes::ClassDb;
     pub use crate::meta::ClassId;
     pub use crate::obj::Singleton;
 }
 
-#[cfg(safeguards_balanced)]
+#[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
 mod balanced {
     pub(crate) use crate::meta::CallContext;
 }
 
-#[cfg(safeguards_balanced)]
+#[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
 use balanced::*;
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 use strict::*;
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // Debug/Display support for classes and enums
 
+// TODO(v0.7): print instance ID for freed objects as `{ freed, id: 24 }` -- ID is cached in the RTTI.
 pub(crate) fn debug_string<T: GodotClass>(
     obj: &Gd<T>,
     f: &mut std::fmt::Formatter<'_>,
     ty: &str,
+    trait_name: Option<&str>,
 ) -> std::fmt::Result {
-    if let Some(id) = obj.instance_id_or_none() {
-        let class: StringName = obj.dynamic_class_string();
-        debug_string_parts(f, ty, id, class, obj.maybe_refcount(), None)
+    if obj.is_instance_valid() {
+        debug_string_parts(f, ty, obj, obj.maybe_refcount(), trait_name)
     } else {
-        write!(f, "{ty} {{ freed obj }}")
+        write!(f, "{ty} {{ freed }}")
     }
 }
 
-#[cfg(since_api = "4.4")]
+#[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
 pub(crate) fn debug_string_variant(
     obj: &Variant,
     f: &mut std::fmt::Formatter<'_>,
@@ -59,30 +63,21 @@ pub(crate) fn debug_string_variant(
         .object_id_unchecked()
         .expect("Variant must be of type OBJECT");
 
-    if id.lookup_validity() {
-        // Object::get_class() currently returns String, but this is future-proof if the return type changes to StringName.
-        let class = obj
-            .call("get_class", &[])
-            .try_to_relaxed::<StringName>()
-            .expect("get_class() must be compatible with StringName");
-
-        let refcount = id.is_ref_counted().then(|| {
-            let count = obj
-                .call("get_reference_count", &[])
-                .try_to_relaxed::<i32>()
-                .expect("get_reference_count() must return integer");
-
-            Ok(count as usize)
-        });
-
-        debug_string_parts(f, ty, id, class, refcount, None)
-    } else {
-        write!(f, "{ty} {{ freed obj }}")
+    let object_ptr = object_ptr_from_id(id);
+    if object_ptr.is_null() {
+        return write!(f, "{ty} {{ freed }}");
     }
+
+    // Borrow instead of Variant->Gd conversion, to keep refcount unchanged. Variant::call() would fail for classes overriding
+    // callp(), e.g. GDScriptNativeClass (https://github.com/godot-rust/gdext/issues/1690).
+    // SAFETY: object_ptr was just looked up, and borrow does not outlive this function.
+    let obj = unsafe { BorrowedGd::<classes::Object>::from_obj_sys(object_ptr) };
+
+    debug_string(&obj, f, ty, None)
 }
 
 // Polyfill for Godot < 4.4, where Variant::object_id_unchecked() is not available.
-#[cfg(before_api = "4.4")]
+#[cfg(before_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.4")))]
 pub(crate) fn debug_string_variant(
     obj: &Variant,
     f: &mut std::fmt::Formatter<'_>,
@@ -90,23 +85,14 @@ pub(crate) fn debug_string_variant(
 ) -> std::fmt::Result {
     sys::strict_assert_eq!(obj.get_type(), VariantType::OBJECT);
 
-    match obj.try_to::<Gd<crate::classes::Object>>() {
+    match obj.try_to::<Gd<classes::Object>>() {
         Ok(obj) => {
-            let id = obj.instance_id(); // Guaranteed valid, since conversion would have failed otherwise.
-            let class = obj.dynamic_class_string();
-
             // Refcount is off-by-one due to now-created Gd<T> from conversion; correct by -1.
-            let refcount = match obj.maybe_refcount() {
-                Some(Ok(rc)) => Some(Ok(rc.saturating_sub(1))),
-                Some(Err(e)) => Some(Err(e)),
-                None => None,
-            };
+            let refcount = obj.maybe_refcount().map(|rc| rc.saturating_sub(1));
 
-            debug_string_parts(f, ty, id, class, refcount, None)
+            debug_string_parts(f, ty, &obj, refcount, None)
         }
-        Err(_) => {
-            write!(f, "{ty} {{ freed obj }}")
-        }
+        Err(_) => write!(f, "{ty} {{ freed }}"),
     }
 }
 
@@ -123,49 +109,67 @@ pub(crate) fn debug_string_nullable<T: GodotClass>(
 
         // SAFETY: checked non-null.
         let obj = unsafe { obj.as_non_null() };
-        debug_string(obj, f, ty)
+        debug_string(obj, f, ty, None)
     }
 }
 
-pub(crate) fn debug_string_with_trait<T: GodotClass>(
+/// Skips `ScriptExtension`, whose `_get_global_name()` is a virtual that would call into user code -- `Debug` often runs during panics.
+#[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
+fn script_global_name(script: &Gd<classes::Script>) -> Option<StringName> {
+    if script.is_dynamic_class_of::<classes::ScriptExtension>() {
+        return None;
+    }
+
+    let name = script.get_global_name();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(before_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.3")))]
+fn script_global_name(_script: &Gd<classes::Script>) -> Option<StringName> {
+    None
+}
+
+/// Script for `Debug` output: `class_name`, else quoted resource path, else `GDScript#id`.
+pub(crate) fn script_debug_name(script: &Gd<classes::Script>) -> String {
+    if let Some(name) = script_global_name(script) {
+        return name.to_string();
+    }
+
+    let path = script.get_path();
+    if !path.is_empty() {
+        return format!("{path:?}");
+    }
+
+    format!("{}#{}", script.get_class(), script.instance_id())
+}
+
+/// `obj` must be valid.
+fn debug_string_parts<T: GodotClass>(
+    f: &mut std::fmt::Formatter<'_>,
+    ty: &str,
     obj: &Gd<T>,
-    f: &mut std::fmt::Formatter<'_>,
-    ty: &str,
-    trt: &str,
-) -> std::fmt::Result {
-    if let Some(id) = obj.instance_id_or_none() {
-        let class: StringName = obj.dynamic_class_string();
-        debug_string_parts(f, ty, id, class, obj.maybe_refcount(), Some(trt))
-    } else {
-        write!(f, "{ty} {{ freed obj }}")
-    }
-}
-
-fn debug_string_parts(
-    f: &mut std::fmt::Formatter<'_>,
-    ty: &str,
-    id: InstanceId,
-    class: StringName,
-    refcount: Option<Result<usize, ()>>,
+    refcount: Option<usize>,
     trait_name: Option<&str>,
 ) -> std::fmt::Result {
+    // Not FFI object_get_class_name(), which reports e.g. RefCounted instead of GDScriptNativeClass.
+    let object = obj.raw.as_object_ref();
+    let class = object.get_class();
+
     let mut builder = f.debug_struct(ty);
     builder
-        .field("id", &id.to_i64())
+        .field("id", &obj.instance_id_unchecked().to_i64())
         .field("class", &format_args!("{class}"));
+
+    if let Some(script) = object.get_script() {
+        builder.field("script", &format_args!("{}", script_debug_name(&script)));
+    }
 
     if let Some(trait_name) = trait_name {
         builder.field("trait", &format_args!("{trait_name}"));
     }
 
-    match refcount {
-        Some(Ok(refcount)) => {
-            builder.field("refc", &refcount);
-        }
-        Some(Err(_)) => {
-            builder.field("refc", &"(N/A during init or drop)");
-        }
-        None => {}
+    if let Some(refcount) = refcount {
+        builder.field("refc", &refcount);
     }
 
     builder.finish()
@@ -246,7 +250,7 @@ where
         let object_ptr = sys::classdb_construct_object(T::class_id().string_sys());
         Gd::<T>::from_constructed_obj_sys(object_ptr)
     };
-    #[cfg(since_api = "4.4")]
+    #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
     obj.upcast_object_mut()
         .notify(crate::classes::notify::ObjectNotification::POSTINITIALIZE);
 
@@ -255,15 +259,124 @@ where
 
 /// # Safety
 /// The caller must ensure that `class_name` corresponds to the actual class name of type `T`.
-pub(crate) unsafe fn singleton_unchecked<T>(class_name: &StringName) -> Gd<T>
+pub(crate) unsafe fn singleton_unchecked_type<T>(class_name: &StringName) -> Gd<T>
 where
     T: GodotClass,
 {
+    // The pointer from global_get_singleton() is only valid while T's init level is loaded. After it unloads, Godot frees the singleton but keeps
+    // a dangling map entry, so dereferencing that pointer would be UB. Validate (balanced+ safeguards). Not a problem _before_ the singleton is
+    // loaded: Godot correctly returns null then, which from_obj_sys turns into a panic.
+    if let Some(current) = crate::init::current_init_level() {
+        sys::balanced_assert!(
+            current >= T::INIT_LEVEL,
+            "{}::singleton() called after the singleton was unloaded (deinit stage).\n\
+            Use `godot::init::is_singleton_available()` to check.",
+            std::any::type_name::<T>(),
+        );
+    }
+
     // SAFETY: class_name validity upheld by caller; binding is initialized.
     unsafe {
         let object_ptr = sys::interface_fn!(global_get_singleton)(class_name.string_sys());
         Gd::<T>::from_obj_sys(object_ptr)
     }
+}
+
+/// Per-singleton cache for engine and user singletons.
+///
+/// `level == None` means "not cached"; otherwise it holds the level at which `ptr` was fetched and `generation` the deinit generation then. `ptr` is
+/// trusted only while the current level still covers `level` and no full deinit happened since (see [`init::singleton_cache_generation`]).
+///
+/// Ordering: the slow path writes `ptr`/`generation` `Relaxed`, then stores `level` last with `Release`. The fast path reads `level` first with
+/// `Acquire`; that pairs with the store, making the earlier `ptr`/`generation` writes visible, so they can be read `Relaxed`.
+///
+/// Public (doc-hidden) only so that `#[class(singleton)]`-generated code can declare a per-type static; not part of the supported API.
+#[doc(hidden)]
+pub struct SingletonCache {
+    ptr: AtomicPtr<std::ffi::c_void>,
+    generation: AtomicU64,
+    level: sys::AtomicEnum<Option<init::InitLevel>>,
+}
+
+impl SingletonCache {
+    // Not Default::default() because of const.
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self {
+            ptr: AtomicPtr::new(std::ptr::null_mut()),
+            generation: AtomicU64::new(0),
+            level: sys::AtomicEnum::default(), // None.
+        }
+    }
+}
+
+/// Cached variant of [`singleton_unchecked_type`], for engine and user (`#[class(singleton)]`) singletons alike.
+///
+/// A singleton's pointer is stable while its init level is loaded, so the `global_get_singleton()` lookup + `StringName` construction is just
+/// overhead. This caches the ptr per type, gated on the init level (and a deinit generation) to structurally prevent stale-pointer use.
+///
+/// # Safety
+/// Same as [`singleton_unchecked_type`]: `make_class_name` must yield `T` class name, and its pointer must be stable during its level lifetime.
+pub(crate) unsafe fn cached_singleton<T>(
+    cache: &SingletonCache,
+    make_class_name: impl FnOnce() -> StringName,
+) -> Gd<T>
+where
+    T: GodotClass,
+{
+    use std::sync::atomic::Ordering;
+
+    let current = init::current_init_level();
+    let generation = init::singleton_cache_generation();
+
+    // Fast path: trust cache if current level still covers cached level and no full deinit since. Read `level` first (`Acquire`), then
+    // `ptr`/`generation` `Relaxed` (see SingletonCache docs).
+    if let Some(cached_level) = cache.level.load()
+        && current.is_some_and(|current| current >= cached_level)
+        && cache.generation.load(Ordering::Relaxed) == generation
+    {
+        let ptr = cache.ptr.load(Ordering::Relaxed);
+        // SAFETY: level + generation guard guarantee singleton still alive; from_obj_sys handles ref-count.
+        return unsafe { Gd::<T>::from_obj_sys(ptr.cast()) };
+    }
+
+    // Slow path. Missing FFI binding makes a call UB -> turn that into a clean panic (covers global ctor/dtor). A `None` level with binding up
+    // is the legit early-Core registration window: fall back to an uncached fetch, just don't cache.
+    assert!(
+        sys::is_godot_initialized(),
+        "{}::singleton() called while the Godot FFI binding is unavailable (global init/deinit). \
+        See is_singleton_available().",
+        std::any::type_name::<T>(),
+    );
+
+    // The pointer from global_get_singleton() is only valid while T's init level is loaded. After it unloads, Godot frees the singleton but
+    // keeps a dangling map entry, so dereferencing that pointer would be UB. Validate except for safeguards-disengaged. This is not a problem
+    // _before_ singleton is loaded; Godot correctly returns null.
+    if let Some(current) = current {
+        sys::balanced_assert!(
+            current >= T::INIT_LEVEL,
+            "{}::singleton() called after its init level was unloaded; the singleton no longer exists.\n\
+            Use `godot::init::is_singleton_available()` to check.",
+            std::any::type_name::<T>(),
+        );
+    }
+
+    let class_name = make_class_name();
+    // SAFETY: class_name matches T; binding initialized (asserted above).
+    let object_ptr = unsafe { sys::interface_fn!(global_get_singleton)(class_name.string_sys()) };
+
+    // Cache only a valid ptr with the level it was observed at; null ptr or `None` level => no valid key, don't cache (fetch still returns it).
+    if !object_ptr.is_null()
+        && let Some(current) = current
+    {
+        // Write `ptr`/`generation` `Relaxed`, then store `level` last with `Release` (see SingletonCache docs).
+        cache.ptr.store(object_ptr.cast(), Ordering::Relaxed);
+        cache.generation.store(generation, Ordering::Relaxed);
+        cache.level.store(Some(current));
+    }
+
+    // SAFETY: null => from_obj_sys panics, identical to current behavior.
+    unsafe { Gd::<T>::from_obj_sys(object_ptr) }
 }
 
 /// Checks that the object with the given instance ID is still alive and that the pointer is valid.
@@ -272,7 +385,7 @@ where
 ///
 /// # Panics (balanced+strict safeguards)
 /// If the object has been freed or the instance ID points to a different object.
-#[cfg(safeguards_balanced)]
+#[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
 pub(crate) fn ensure_object_alive(
     instance_id: InstanceId,
     old_object_ptr: sys::GDExtensionObjectPtr,
@@ -293,10 +406,10 @@ pub(crate) fn ensure_object_alive(
     );
 }
 
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 pub(crate) fn ensure_object_inherits(derived: ClassId, base: ClassId, instance_id: InstanceId) {
     if derived == base
-        || base == Object::class_id() // for Object base, anything inherits by definition
+        || base == classes::Object::class_id() // for Object base, anything inherits by definition
         || is_derived_base_cached(derived, base)
     {
         return;
@@ -308,7 +421,7 @@ pub(crate) fn ensure_object_inherits(derived: ClassId, base: ClassId, instance_i
     )
 }
 
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 pub(crate) fn ensure_binding_not_null<T>(binding: sys::GDExtensionClassInstancePtr)
 where
     T: GodotClass + Bounds<Declarer = bounds::DeclUser>,
@@ -348,7 +461,7 @@ pub(crate) fn panic_placeholder_bind<T>(method: &str) -> ! {
 // Implementation of this file
 
 /// Checks if `derived` inherits from `base`, using a cache for _successful_ queries.
-#[cfg(safeguards_strict)]
+#[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
 fn is_derived_base_cached(derived: ClassId, base: ClassId) -> bool {
     use std::collections::HashSet;
 

@@ -20,9 +20,16 @@ pub use sys::{ExtVariantType, GodotFfi};
 pub use crate::builtin::meta_reexport::PackedElement;
 
 /// Conversion of [`GodotFfi`] types to/from [`Variant`].
+///
+/// Implementations may use rust-side marshalling for types where `RustMarshal` is implemented, bypassing FFI.
+///
+/// This trait overlaps strongly with `GodotType`, but currently has an `impl ObjectArg<'gd>` on top. Vice versa, following types implement
+/// `GodotType` but not `GodotFfiVariant`: `u8, u16, u32, i8, i16, i32, f32, u64`.
 #[doc(hidden)]
 pub trait GodotFfiVariant: Sized + GodotFfi {
+    // TODO(v0.5.x): rename -> rust_{to,from}_variant
     fn ffi_to_variant(&self) -> Variant;
+
     fn ffi_from_variant(variant: &Variant) -> Result<Self, ConvertError>;
 }
 
@@ -89,6 +96,10 @@ pub trait GodotType: GodotConvert<Via = Self> + Clone + Sized + 'static
     /// Returning false only means that this is not a special case, not that it cannot be `None`. Regular checks are expected to run afterward.
     ///
     /// This exists only for var-calls and serves a similar purpose as `GodotNullableType::ffi_is_null()` (although that handles general cases).
+    ///
+    /// The motivating case: when clearing an `#[export]`ed `Option<Gd<T>>` property in the Godot inspector, Godot 4.2 does not always send a nil
+    /// variant. See the `Gd<T>` override of this method, which recognizes the empty-`NodePath` case sent by the inspector's clear button.
+    // TODO(v0.7): if Godot 4.2 is no longer supported by then, check if this entire mechanism can be removed.
     #[doc(hidden)]
     fn qualifies_as_special_none(_from_variant: &Variant) -> bool {
         false
@@ -174,6 +185,11 @@ pub(crate) trait GodotNullableType: GodotType {
 pub trait Element: ToGodot + FromGodot + 'static {
     // Note: several indirections in `Element` and the global `element_*` functions go through `GodotConvert::Via`,
     // to not require Self: `GodotType`. What matters is how array elements map to Godot on the FFI level (`GodotType` trait).
+
+    /// Whether this element type can bypass `T`'s `Default` impl and use Godot's default-initialization instead.
+    /// Optimizes APIs like [`Array::resize_default()`][crate::builtin::Array::resize_default].
+    #[doc(hidden)]
+    const USE_GODOT_DEFAULT: bool = false;
 
     #[doc(hidden)]
     fn debug_validate_elements(_array: &builtin::Array<Self>) -> Result<(), ConvertError> {
@@ -268,7 +284,7 @@ mod godot_immutable_impls {
     unsafe impl GodotImmutable for PackedStringArray {}
     unsafe impl GodotImmutable for PackedVector2Array {}
     unsafe impl GodotImmutable for PackedVector3Array {}
-    #[cfg(since_api = "4.3")]
+    #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
     unsafe impl GodotImmutable for PackedVector4Array {}
 
     unsafe impl<T> GodotImmutable for Array<T>

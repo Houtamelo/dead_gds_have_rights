@@ -209,6 +209,7 @@ where
     /// * If another `Gd` smart pointer pointing to the same Rust instance has a live `GdRef` or `GdMut` guard bound.
     /// * If there is an ongoing function call from GDScript to Rust, which currently holds a `&T` or `&mut T`
     ///   reference to the user instance. This can happen through re-entrancy (Rust -> GDScript -> Rust call).
+    ///   To avoid this, the inner method can call [`self.unbind()`][crate::obj::WithBaseField::unbind].
     /// * If the object is a placeholder instance with no Rust part. See [`bind()`][Self::bind] for details.
     pub fn bind_mut(&mut self) -> GdMut<'_, T> {
         self.raw.bind_mut()
@@ -243,7 +244,7 @@ where
     ///
     /// On Godot versions before 4.3 placeholder substitution does not exist; non-tool classes are instead filtered out at registration when the
     /// `tool_only_in_editor` config option is enabled (the default). This method then always returns `false`.
-    #[cfg(all(feature = "trace", feature = "upcoming-editor-placeholders"))]
+    #[cfg(all(feature = "itest", feature = "upcoming-editor-placeholders"))] #[cfg_attr(published_docs, doc(cfg(all(feature = "itest", feature = "upcoming-editor-placeholders"))))]
     pub fn is_editor_placeholder(&self) -> bool {
         self.raw.storage().is_none()
     }
@@ -334,7 +335,8 @@ impl<T: GodotClass> Gd<T> {
     /// classes are involved (e.g. a `Gd<Node>` whose dynamic type is `Sprite2D`, or a GDScript class inheriting `T`).
     ///
     /// Unlike [`Object::get_class()`][crate::classes::Object::get_class], this needs no `Inherits<Object>` bound and returns a
-    /// comparable [`ClassId`] instead of `GString`.
+    /// comparable [`ClassId`] instead of `GString`. It also reports the nearest native class, e.g. `RefCounted` for a
+    /// `GDScriptNativeClass` object. `get_class()` reports the engine-internal class.
     ///
     /// To test whether the dynamic class _inherits_ a given class (not just equals it), use [`is_dynamic_class()`][Self::is_dynamic_class] or
     ///  [`is_dynamic_class_of()`][Self::is_dynamic_class_of].
@@ -377,24 +379,8 @@ impl<T: GodotClass> Gd<T> {
     }
 
     /// Returns the reference count, if the dynamic object inherits `RefCounted`; and `None` otherwise.
-    ///
-    /// Returns `Err(())` if obtaining reference count failed, due to being called during init/drop.
-    pub(crate) fn maybe_refcount(&self) -> Option<Result<usize, ()>> {
-        // May become infallible if implemented via call() on Object, if ref-count bit of instance ID is set.
-        // This would likely be more efficient, too.
-
-        // Fast check if ref-counted without downcast.
-        if !self.instance_id().is_ref_counted() {
-            return None;
-        }
-
-        // Optimization: call `get_reference_count()` directly. Might also increase reliability and obviate the need for Result.
-
-        let rc = self
-            .raw
-            .try_with_ref_counted(|refc| refc.get_reference_count());
-
-        Some(rc.map(|i| i as usize))
+    pub(crate) fn maybe_refcount(&self) -> Option<usize> {
+        self.raw.maybe_refcount()
     }
 
     /// Create a non-owning pointer from this.
@@ -414,12 +400,10 @@ impl<T: GodotClass> Gd<T> {
         std::mem::forget(self);
     }
 
-    #[cfg(feature = "trace")] // itest only.
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     #[doc(hidden)]
     pub fn test_refcount(&self) -> Option<usize> {
         self.maybe_refcount()
-            .transpose()
-            .expect("failed to obtain refcount")
     }
 
     /// **Upcast:** convert into a smart pointer to a base class. Always succeeds.
@@ -447,7 +431,7 @@ impl<T: GodotClass> Gd<T> {
     /// Equivalent to [`upcast::<Object>()`][Self::upcast], but without bounds.
     // Not yet public because it might need _mut/_ref overloads, and 6 upcast methods are a bit much...
     #[doc(hidden)] // no public API, but used by #[signal].
-    pub fn upcast_object(self) -> Gd<classes::Object> {
+    pub fn __upcast_object(self) -> Gd<classes::Object> {
         self.owned_cast()
             .expect("Upcast to Object failed. This is a bug; please report it.")
     }
@@ -610,7 +594,7 @@ impl<T: GodotClass> Gd<T> {
         //
         // Without the feature (v0.5-compatible default): editor branch is skipped; all states fall through to the direct `create` callback
         // below, returning a real Rust instance even for non-tool classes in the editor. Migration warning below flags the v0.6 change.
-        #[cfg(feature = "upcoming-editor-placeholders")]
+        #[cfg(feature = "upcoming-editor-placeholders")] #[cfg_attr(published_docs, doc(cfg(feature = "upcoming-editor-placeholders")))]
         if sys::is_editor_or_unknown().unwrap_or(false) {
             let class_name = T::class_id().to_string_name();
 
@@ -659,9 +643,9 @@ impl<T: GodotClass> Gd<T> {
         // Fast path if not running in the editor: bypass substitution and directly call creation func.
         unsafe {
             // Default value (and compat one) for `p_notify_postinitialize` is true in Godot.
-            #[cfg(since_api = "4.4")]
+            #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
             let object_ptr = callbacks::create::<T>(std::ptr::null_mut(), sys::conv::SYS_TRUE);
-            #[cfg(before_api = "4.4")]
+            #[cfg(before_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.4")))]
             let object_ptr = callbacks::create::<T>(std::ptr::null_mut());
 
             Gd::from_constructed_obj_sys(object_ptr)
@@ -739,10 +723,10 @@ impl<T: GodotClass> Gd<T> {
     /// # Safety
     /// `ptr` must point to a valid object of this type.
     pub(crate) unsafe fn from_constructed_obj_sys(ptr: sys::GDExtensionObjectPtr) -> Self {
-        #[cfg(before_api = "4.7")]
+        #[cfg(before_api = "4.7")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.7")))]
         let obj = unsafe { Gd::<T>::from_obj_sys(ptr) };
 
-        #[cfg(since_api = "4.7")]
+        #[cfg(since_api = "4.7")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.7")))]
         let obj = unsafe { Gd::<T>::from_obj_sys_weak(ptr) };
 
         obj
@@ -790,7 +774,7 @@ impl<T: GodotClass> Gd<T> {
         unsafe { Self::from_obj_sys_weak_or_none(ptr).unwrap() }
     }
 
-    #[cfg(feature = "trace")] // itest only.
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     #[doc(hidden)]
     pub unsafe fn __from_obj_sys_weak(ptr: sys::GDExtensionObjectPtr) -> Self {
         unsafe { Self::from_obj_sys_weak(ptr) }
@@ -877,6 +861,12 @@ impl<T: GodotClass> Gd<T> {
         );
 
         let callable = Callable::from_once_fn("run_deferred", move |_| {
+            // Skip if the engine is exiting: the deferred call would otherwise run after `SceneTree` teardown, where accessing freed objects
+            // (e.g. autoloads) panics. This matches Godot's own `call_deferred()`, which drops queued calls to freed objects at shutdown.
+            // See `async_runtime::is_engine_exiting()`.
+            if crate::task::is_engine_exiting() {
+                return;
+            }
             gd_function(obj);
         });
         callable.call_deferred(&[]);
@@ -954,7 +944,7 @@ where
         // static type information to be correct. This is a no-op in Release mode.
         // Skip check during panic unwind; would need to rewrite whole thing to use Result instead. Having BOTH panic-in-panic and bad type is
         // a very unlikely corner case.
-        #[cfg(safeguards_strict)]
+        #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
         if !is_panic_unwind {
             self.raw
                 .check_dynamic_type(&crate::meta::CallContext::gd::<T>("free"));
@@ -1009,12 +999,9 @@ where
     /// }
     /// ```
     pub fn try_to_unique(self) -> Result<Self, (Self, usize)> {
-        use crate::obj::bounds::DynMemory as _;
-
-        match <T as Bounds>::DynMemory::get_ref_count(&self.raw) {
-            Some(1) => Ok(self),
-            Some(ref_count) => Err((self, ref_count)),
-            None => unreachable!(),
+        match self.raw.ref_count() {
+            1 => Ok(self),
+            ref_count => Err((self, ref_count)),
         }
     }
 }
@@ -1027,6 +1014,22 @@ impl Gd<classes::Object> {
     /// Implemented only on `Object` because for all other classes, this property is statically known.
     pub fn is_ref_counted(&self) -> bool {
         self.instance_id_unchecked().is_ref_counted()
+    }
+
+    /// Increments the refcount, or returns `None` if the object is dead.
+    ///
+    /// Used for engine getters like `Callable::get_object()`, which neither inc-ref nor validate: they can hand out a pointer to an
+    /// already-freed object, e.g. when it was destroyed on another thread. Inc-ref would then access the freed instance and panic -- fatal
+    /// if that happens during `Drop`, see [`FallibleSignalFuture`][crate::task::FallibleSignalFuture]. Hence the liveness check first.
+    ///
+    /// Best-effort: the object can still be freed between check and inc-ref.
+    pub(crate) fn validate_and_inc_ref(mut self) -> Option<Self> {
+        if !self.is_instance_valid() {
+            return None;
+        }
+
+        self.raw.refc_inc();
+        Some(self)
     }
 }
 
@@ -1198,12 +1201,15 @@ impl<T: GodotClass> GodotType for Gd<T> {
         }
     }
 
+    /// Recognizes the Godot inspector's "clear" action on an `#[export]`ed `Option<Gd<T>>` property.
+    ///
+    /// When unsetting such a property in the editor, Godot 4.2 behaves inconsistently:
+    /// - 🔁 reset button: passes null object pointer inside the variant (as expected, handled by the regular nil check).
+    /// - 🧹 clear button: sends a `NodePath` with an empty string, rather than a nil variant.
+    ///
+    /// We detect the latter case and return `Gd::null()` instead of failing to convert the `NodePath` (i.e. panic in `from_variant()` or
+    /// error in `try_from_variant()`).
     fn qualifies_as_special_none(from_variant: &Variant) -> bool {
-        // Behavior in Godot 4.2 when unsetting an #[export]'ed property:
-        // 🔁 reset button: passes null object pointer inside Variant (as expected).
-        // 🧹 clear button: sends a NodePath with an empty string (!?).
-
-        // We recognize the latter case and return a Gd::null() instead of failing to convert the NodePath.
         if let Ok(node_path) = from_variant.try_to::<NodePath>()
             && node_path.is_empty()
         {
@@ -1355,9 +1361,21 @@ impl<T: GodotClass> Display for Gd<T> {
     }
 }
 
+/// Prints instance ID, dynamic class, attached script, and refcount (for `RefCounted` classes).
+///
+/// ```text
+/// Gd { id: 24, class: Node }                              // No script.
+/// Gd { id: 24, class: RefCounted, refc: 1 }               // Reference-counted.
+/// Gd { id: 24, class: Node, script: PlayerController }    // Script with `class_name`.
+/// Gd { id: 24, class: Node, script: "res://player.gd" }   // Script without `class_name`.
+/// Gd { id: 24, class: Node, script: GDScript#31 }         // Script without `class_name` or path.
+/// Gd { freed }                                            // Object was freed.
+/// ```
+///
+/// `script` requires Godot 4.3 for `class_name`; before that, path or ID is shown.
 impl<T: GodotClass> Debug for Gd<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        classes::debug_string(self, f, "Gd")
+        classes::debug_string(self, f, "Gd", None)
     }
 }
 

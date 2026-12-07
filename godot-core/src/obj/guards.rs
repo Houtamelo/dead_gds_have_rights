@@ -8,9 +8,9 @@
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 
-#[cfg(feature = "experimental-threads")]
+#[cfg(feature = "experimental-threads")] #[cfg_attr(published_docs, doc(cfg(feature = "experimental-threads")))]
 use godot_cell::blocking::{InaccessibleGuard, MutGuard, RefGuard};
-#[cfg(not(feature = "experimental-threads"))]
+#[cfg(not(feature = "experimental-threads"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "experimental-threads"))))]
 use godot_cell::panicking::{InaccessibleGuard, MutGuard, RefGuard};
 use godot_ffi::out;
 
@@ -109,8 +109,7 @@ impl<'a, D> DynGdRef<'a, D>
 where
     D: ?Sized + 'static,
 {
-    #[doc(hidden)]
-    pub fn from_guard<T: AsDyn<D>>(guard: GdRef<'a, T>) -> Self {
+    pub(crate) fn from_guard<T: AsDyn<D>>(guard: GdRef<'a, T>) -> Self {
         let obj = &*guard;
         let dyn_obj = obj.dyn_upcast();
 
@@ -155,8 +154,7 @@ impl<'a, D> DynGdMut<'a, D>
 where
     D: ?Sized + 'static,
 {
-    #[doc(hidden)]
-    pub fn from_guard<T: AsDyn<D>>(mut guard: GdMut<'a, T>) -> Self {
+    pub(crate) fn from_guard<T: AsDyn<D>>(mut guard: GdMut<'a, T>) -> Self {
         let obj = &mut *guard;
         let dyn_obj = obj.dyn_upcast_mut();
 

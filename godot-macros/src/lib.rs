@@ -1,3 +1,4 @@
+#![cfg_attr(published_docs, feature(doc_cfg))]
 /*
  * Copyright (c) godot-rust; Bromeon and contributors.
  * This Source Code Form is subject to the terms of the Mozilla Public
@@ -1045,6 +1046,33 @@ pub fn derive_godot_class(input: TokenStream) -> TokenStream {
 ///
 /// Make sure you understand the limitations in the [tutorial](https://godot-rust.github.io/book/register/virtual-functions.html).
 ///
+/// ### Async virtual functions
+///
+/// A `#[func(virtual)]` may be declared `async fn`, to allow GDScript overrides that use `await`. The Rust caller then awaits the override's
+/// completion and receives its return value. Calling the method returns a future that integrates with [`task::spawn`](../task/fn.spawn.html).
+///
+/// ```no_run
+/// # #[cfg(since_api = "4.3")]
+/// # mod conditional {
+/// # use godot::prelude::*;
+/// # #[derive(GodotClass)]
+/// # #[class(init, base = Node)]
+/// # struct MyStruct { base: Base<Node> }
+/// #[godot_api]
+/// impl MyStruct {
+///     #[func(virtual, gd_self)]
+///     async fn compute(this: Gd<Self>, input: i64) -> i64 {
+///         input * 10
+///     }
+/// }
+/// # }
+/// ```
+///
+/// Limitations:
+/// - Only GDScript overrides may use `await`; other scripting languages are not supported.
+/// - The Rust default body (run when no script overrides the method) must be synchronous.
+/// - To await across `task::spawn` (not just inline), use `gd_self`, since `&self`/`&mut self` cannot be held across `.await`.
+///
 /// ## RPC attributes
 /// You can use the `#[rpc]` attribute to let your functions act as remote procedure calls (RPCs) in Godot. This is the Rust equivalent of
 /// GDScript's [`@rpc` annotation](https://docs.godotengine.org/en/stable/tutorials/networking/high_level_multiplayer.html#remote-procedure-calls).
@@ -1360,7 +1388,7 @@ pub fn godot_dyn(_meta: TokenStream, input: TokenStream) -> TokenStream {
     translate(input, class::attribute_godot_dyn)
 }
 
-/// Derive macro for [`GodotConvert`](../meta/trait.GodotConvert.html) on structs.
+/// Derive macro for [`GodotConvert`](../meta/trait.GodotConvert.html) on structs and enums.
 ///
 /// This derive macro also derives [`ToGodot`](../meta/trait.ToGodot.html) and [`FromGodot`](../meta/trait.FromGodot.html).
 ///
@@ -1404,7 +1432,36 @@ pub fn godot_dyn(_meta: TokenStream, input: TokenStream) -> TokenStream {
 /// assert_eq!(obj.to_godot(), &GString::from("hello!"));
 /// ```
 ///
-/// However, it will not work for structs with more than one field, even if that field is zero sized:
+/// Additional fields are allowed if they are zero-sized types (ZSTs) and annotated with `#[godot(skip)]`. Such fields must implement `Default`,
+/// which is used to rebuild them in `FromGodot`. This makes generic types usable from Godot, for example a type-safe `Key<T>`:
+/// ```no_run
+/// use godot::prelude::*;
+/// use std::marker::PhantomData;
+///
+/// #[derive(GodotConvert)]
+/// #[godot(transparent)]
+/// struct Key<T> {
+///     id: u32,
+///     #[godot(skip)]
+///     _marker: PhantomData<T>,
+/// }
+/// ```
+///
+/// [`Var`] and [`Export`] cannot be derived for generic types:
+/// ```compile_fail
+/// use godot::prelude::*;
+/// use std::marker::PhantomData;
+///
+/// #[derive(GodotConvert, Var)]
+/// #[godot(transparent)]
+/// struct Key<T> {
+///     id: u32,
+///     #[godot(skip)]
+///     _marker: PhantomData<T>,
+/// }
+/// ```
+///
+/// You cannot use `#[godot(skip)]` on sized fields, or have more than one sized field.
 /// ```compile_fail
 /// use godot::prelude::*;
 ///
@@ -1412,7 +1469,21 @@ pub fn godot_dyn(_meta: TokenStream, input: TokenStream) -> TokenStream {
 /// #[godot(transparent)]
 /// struct SomeNewtype {
 ///     int: i64,
-///     zst: (),
+///     #[godot(skip)]
+///     other_int: i64,
+/// }
+/// ```
+/// ```compile_fail
+/// use godot::prelude::*;
+/// use std::marker::PhantomData;
+///
+/// #[derive(GodotConvert)]
+/// #[godot(transparent)]
+/// struct SomeNewtype<T> {
+///     int: i64,
+///     other_int: i64,
+///     #[godot(skip)]
+///     _marker: PhantomData<T>,
 /// }
 /// ```
 ///
@@ -1492,7 +1563,7 @@ pub fn derive_godot_convert(input: TokenStream) -> TokenStream {
     translate(input, derive::derive_godot_convert)
 }
 
-/// Derive macro for [`Var`](../register/property/trait.Var.html) on enums.
+/// Derive macro for [`Var`](../register/property/trait.Var.html) on enums and `#[godot(transparent)]` structs.
 ///
 /// This expects a derived [`GodotConvert`](../meta/trait.GodotConvert.html) implementation, using a manual
 /// implementation of `GodotConvert` may lead to incorrect values being displayed in Godot.
@@ -1501,7 +1572,7 @@ pub fn derive_var(input: TokenStream) -> TokenStream {
     translate(input, derive::derive_var)
 }
 
-/// Derive macro for [`Export`](../register/property/trait.Export.html) on enums.
+/// Derive macro for [`Export`](../register/property/trait.Export.html) on enums and `#[godot(transparent)]` structs.
 ///
 /// See also [`Var`].
 #[proc_macro_derive(Export, attributes(godot))]

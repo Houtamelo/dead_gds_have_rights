@@ -466,13 +466,7 @@ impl<T: Element> Array<T> {
     ///
     /// If you know that the new size is smaller, then consider using [`shrink`][AnyArray::shrink] instead.
     pub fn resize(&mut self, new_size: usize, value: impl AsArg<T>) {
-        self.balanced_ensure_mutable();
-
-        let original_size = self.len();
-
-        // SAFETY: While we do insert `Variant::nil()` if the new size is larger, we then fill it with `value` ensuring that all values in the
-        // array are of type `T` still.
-        unsafe { self.as_inner_mut() }.resize(to_i64(new_size));
+        let original_size = self.resize_inner(new_size);
 
         meta::arg_into_ref!(value: T);
 
@@ -489,6 +483,37 @@ impl<T: Element> Array<T> {
             // ptr_mut() lookup could be optimized if we know the internal layout.
             unsafe { variant.move_into_var_ptr(ptr_mut) };
         }
+    }
+
+    /// Resizes the array, filling new elements with `T`'s default value.
+    ///
+    /// `resize_default(n)` behaves like `array.resize(n, T::default())`, but can bypass the `Default` trait for some `T` and directly use Godot's
+    /// [`Array.resize()`](https://docs.godotengine.org/en/stable/classes/class_array.html#class-array-method-resize). Unlike the latter, this
+    /// method maintains type safety for element types like `Gd<T>`, not allowing nils.
+    ///
+    /// Use [`resize()`][Self::resize] if you need more flexibility.
+    // noinspection RsConstantConditionIf -- Jetbrains IDE false positive.
+    pub fn resize_default(&mut self, new_size: usize)
+    where
+        T: Default,
+    {
+        // If type opts in to Godot's default-initialization, use that to avoid element-wise construction. Private API only for godot-rust types.
+        if T::USE_GODOT_DEFAULT {
+            self.resize_inner(new_size);
+        } else {
+            self.resize(new_size, meta::owned_into_arg(T::default()));
+        }
+    }
+
+    fn resize_inner(&mut self, new_size: usize) -> usize {
+        self.balanced_ensure_mutable();
+
+        let original_size = self.len();
+
+        // SAFETY: Godot's `resize()` fills new slots with type-appropriate defaults for typed arrays (e.g. 0 for int, nil for Variant).
+        // Callers that need non-default values (like `resize()`) must overwrite the new slots afterward.
+        unsafe { self.as_inner_mut() }.resize(to_i64(new_size));
+        original_size
     }
 
     /// Appends another array at the end of this array. Equivalent of `append_array` in GDScript.
@@ -854,8 +879,7 @@ impl<T: Element> Array<T> {
     ///
     /// In particular this means that all reads are fine, since all values can be converted to `Variant`. However, writes are only OK
     /// if they match the type `T`.
-    #[doc(hidden)]
-    pub unsafe fn as_inner_mut(&self) -> inner::InnerArray<'_> {
+    pub(crate) unsafe fn as_inner_mut(&self) -> inner::InnerArray<'_> {
         // The memory layout of `Array<T>` does not depend on `T`.
         inner::InnerArray::from_outer_typed(self)
     }
@@ -881,7 +905,7 @@ impl<T: Element> Array<T> {
     /// Note also that any `GodotType` can be written to a `Variant` array.
     ///
     /// In the current implementation, both cases will produce a panic rather than undefined behavior, but this should not be relied upon.
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     unsafe fn assume_type_ref<U: Element>(&self) -> &Array<U> {
         // SAFETY: per function precondition.
         unsafe { std::mem::transmute::<&Array<T>, &Array<U>>(self) }
@@ -928,7 +952,7 @@ impl<T: Element> Array<T> {
     }
 
     /// Validates that all elements in this array can be converted to integers of type `T`.
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     pub(crate) fn debug_validate_int_elements(&self) -> Result<(), ConvertError> {
         // SAFETY: every element is internally represented as Variant.
         let canonical_array = unsafe { self.assume_type_ref::<Variant>() };
@@ -950,7 +974,7 @@ impl<T: Element> Array<T> {
     }
 
     // No-op in Release. Avoids O(n) conversion checks, but still panics on access.
-    #[cfg(not(safeguards_strict))]
+    #[cfg(not(safeguards_strict))] #[cfg_attr(published_docs, doc(cfg(not(safeguards_strict))))]
     pub(crate) fn debug_validate_int_elements(&self) -> Result<(), ConvertError> {
         Ok(())
     }
@@ -1140,7 +1164,9 @@ unsafe impl<T: Element> GodotFfi for Array<T> {
 }
 
 // Only implement for untyped arrays; typed arrays cannot be nested in Godot.
-impl Element for VarArray {}
+impl Element for VarArray {
+    const USE_GODOT_DEFAULT: bool = true;
+}
 
 impl<T: Element> GodotConvert for Array<T> {
     type Via = Self;
@@ -1629,7 +1655,7 @@ macro_rules! vslice {
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // Serde support
 
-#[cfg(feature = "serde")]
+#[cfg(feature = "serde")] #[cfg_attr(published_docs, doc(cfg(feature = "serde")))]
 mod serialize {
     use std::marker::PhantomData;
 

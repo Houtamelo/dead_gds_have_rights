@@ -21,7 +21,7 @@ use crate::models::domain::{
     ModName, TyName,
 };
 use crate::util::{ident, make_string_name};
-use crate::{SubmitFn, util};
+use crate::{SubmitFn, special_cases, util};
 
 pub fn generate_class_files(
     api: &ExtensionApi,
@@ -132,7 +132,7 @@ fn make_class(class: &Class, ctx: &mut Context, view: &ApiView) -> GeneratedClas
     let (cfg_attributes, cfg_inner_attributes);
     if class.is_experimental {
         cfg_attributes = quote! {
-            // #[cfg(feature = "experimental-godot-api")]
+            // #[cfg(feature = "experimental-godot-api")] #[cfg_attr(published_docs, doc(cfg(feature = "experimental-godot-api")))]
             #[cfg_attr(published_docs, doc(cfg(feature = "experimental-godot-api")))]
         };
         cfg_inner_attributes = quote! {
@@ -488,8 +488,10 @@ fn make_constructor_and_default(class: &Class, ctx: &Context) -> Construction {
         quote! {
             impl crate::obj::Singleton for #class_name {
                 fn singleton() -> crate::obj::Gd<Self> {
-                    // SAFETY: Class name matches type T, per code generator.
-                    unsafe { crate::classes::singleton_unchecked(&#godot_class_stringname) }
+                    static CACHE: crate::classes::SingletonCache = crate::classes::SingletonCache::new();
+
+                    // SAFETY: Class name matches type T, per code generator. Built-in engine singleton -> safe to cache.
+                    unsafe { crate::classes::cached_singleton::<Self>(&CACHE, || #godot_class_stringname) }
                 }
             }
         }
@@ -594,6 +596,8 @@ fn make_class_method_definition(
 
     let validated_obj = if method.qualifier() == FnQualifier::Static {
         quote! { None }
+    } else if special_cases::is_class_method_unvalidated(class.name(), godot_method_name) {
+        quote! { Some(crate::obj::ValidatedObject::unvalidated(self.object_ptr)) }
     } else {
         quote! { Some(self.__validated_obj()) }
     };

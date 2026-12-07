@@ -11,8 +11,10 @@ use std::fmt;
 use godot_ffi as sys;
 use sys::{ExtVariantType, GodotFfi, ffi_methods};
 
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
+use crate::builtin::inner;
 use crate::builtin::math::{FloatExt, GlamConv, GlamType};
-use crate::builtin::{RVec4, Vector4Axis, Vector4i, inner, real};
+use crate::builtin::{RVec4, Vector4Axis, Vector4i, real};
 
 /// Vector used for 4D math using floating point coordinates.
 ///
@@ -72,6 +74,7 @@ impl_vector_fns!(Vector4, RVec4, real, (x, y, z, w));
 
 /// # Specialized `Vector4` functions
 impl Vector4 {
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     #[doc(hidden)]
     #[inline]
     pub fn as_inner(&self) -> inner::InnerVector4<'_> {
@@ -79,7 +82,7 @@ impl Vector4 {
     }
 }
 
-impl_float_vector_fns!(Vector4, Vector4i, (x, y, z, w));
+impl_float_vector_fns!(Vector4, Vector4i, to_vector4i, (x, y, z, w));
 impl_vector4x_fns!(Vector4, real);
 impl_vector3_vector4_fns!(Vector4, (x, y, z, w));
 
@@ -118,7 +121,7 @@ impl GlamConv for Vector4 {
     type Glam = RVec4;
 }
 
-#[cfg(test)]
+#[cfg(test)] #[cfg_attr(published_docs, doc(cfg(test)))]
 mod test {
     use super::*;
     use crate::builtin::math::assert_eq_approx;
@@ -137,7 +140,7 @@ mod test {
         assert_eq!(vector.sign(), Vector4::new(1., -1., 0., 1.));
     }
 
-    #[cfg(feature = "serde")]
+    #[cfg(feature = "serde")] #[cfg_attr(published_docs, doc(cfg(feature = "serde")))]
     #[test]
     fn serde_roundtrip() {
         let vector = Vector4::default();

@@ -1,3 +1,4 @@
+#![cfg_attr(published_docs, feature(doc_cfg))]
 /*
  * Copyright (c) godot-rust; Bromeon and contributors.
  * This Source Code Form is subject to the terms of the Mozilla Public
@@ -42,7 +43,7 @@
 
 // More validations in godot crate. #[cfg]s are checked in godot-core.
 
-#[cfg(all(feature = "codegen-lazy-fptrs", feature = "experimental-threads"))]
+#[cfg(all(feature = "codegen-lazy-fptrs", feature = "experimental-threads"))] #[cfg_attr(published_docs, doc(cfg(all(feature = "codegen-lazy-fptrs", feature = "experimental-threads"))))]
 compile_error!(
     "Cannot combine `lazy-function-tables` and `experimental-threads` features;\n\
     thread safety for lazy-loaded function pointers is not yet implemented."
@@ -78,7 +79,7 @@ mod extras;
 mod global;
 mod godot_ffi;
 mod interface_init;
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")] #[cfg_attr(published_docs, doc(cfg(target_os = "linux")))]
 pub mod linux_reload_workaround;
 mod opaque;
 mod shard_registry;
@@ -103,7 +104,7 @@ pub use init_level::*;
 pub use string_cache::StringCache;
 pub use toolbox::*;
 
-pub use crate::godot_ffi::{ExtVariantType, GodotFfi, PrimitiveConversionError, PtrcallType};
+pub use crate::godot_ffi::{ExtVariantType, GodotFfi, PtrcallType};
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // API to access Godot via FFI
@@ -115,27 +116,60 @@ pub use binding::*;
 use binding::{
     initialize_binding, initialize_builtin_method_table, initialize_class_core_method_table,
     initialize_class_editor_method_table, initialize_class_scene_method_table,
-    initialize_class_server_method_table, runtime_metadata,
+    initialize_class_servers_method_table, runtime_metadata,
 };
+#[cfg(not(wasm_nothreads))] #[cfg_attr(published_docs, doc(cfg(not(wasm_nothreads))))]
+use thread_ids::MAIN_THREAD_ID;
+pub use thread_ids::current_thread_id;
 
-#[cfg(not(wasm_nothreads))]
-static MAIN_THREAD_ID: ManualInitCell<std::thread::ThreadId> = ManualInitCell::new();
+mod thread_ids {
+    use std::thread::{self, ThreadId};
+
+    #[cfg(not(wasm_nothreads))] #[cfg_attr(published_docs, doc(cfg(not(wasm_nothreads))))]
+    use crate::ManualInitCell;
+
+    #[cfg(not(wasm_nothreads))] #[cfg_attr(published_docs, doc(cfg(not(wasm_nothreads))))]
+    pub(super) static MAIN_THREAD_ID: ManualInitCell<ThreadId> = ManualInitCell::new();
+
+    // Cache thread ID for perf reasons, comparison:
+    // * direct, Arc refcount      -- thread::current().id()                                               2.250 ns/call
+    // * lazy (this one)           -- thread_local! { static X: ThreadId = thread::current().id(); })      0.246 ns/call
+    // * const + access-site check -- thread_local! { static X: Cell<Option<ThreadId>> = const {None} })   0.185 ns/call
+    //
+    // The const one is only faster in executables (local-exec TLS). In a cdylib, both variants go through a `__tls_get_addr` call that dominates,
+    // so const-init would just add manual init code for no measurable gain. See also https://github.com/rust-lang/rust/issues/147194.
+    thread_local! {
+        static CURRENT_THREAD_ID: ThreadId = thread::current().id();
+    }
+
+    #[inline(always)] // Ensure no overhead -> only thread-local load.
+    pub fn current_thread_id() -> ThreadId {
+        CURRENT_THREAD_ID.with(|id| *id)
+    }
+}
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // Deferred editor messages
 
-/// Warnings/errors collected during startup, and deferred until editor UI is ready.
-static STARTUP_MESSAGES: Global<Vec<StartupMessage>> = Global::default();
+/// Startup diagnostics, deferred until the editor UI is ready. Lives for the whole process, thus not reset by [`deinitialize`].
+static STARTUP_MESSAGES: Global<StartupMessages> = Global::default();
 
-/// Set to `true` after [`print_deferred_startup_messages`] has flushed once. From then on, new messages are printed directly instead
-/// of queued, so warnings/errors emitted later are not silently dropped.
-static STARTUP_MESSAGES_FLUSHED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// State behind [`STARTUP_MESSAGES`], all fields under the same lock.
+#[derive(Default)]
+struct StartupMessages {
+    /// Messages collected so far. Drained by [`print_deferred_startup_messages`].
+    deferred: Vec<StartupMessage>,
 
-/// Tracks message keys already emitted via the `once` flag of `defer_startup_warn!`/`defer_startup_error!`.
-/// Ensures each message is only shown once even if the code path fires multiple times. Keys are prefixed
-/// per source (`w:` warn, `e:` error explicit id, `e@` error implicit call site) to avoid collisions.
-static ONCE_EMITTED_MESSAGES: Global<std::collections::HashSet<&'static str>> = Global::default();
+    /// Set after the first flush. From then on, new messages are printed directly instead of queued, so late ones are not silently dropped.
+    flushed: bool,
+
+    /// Set once a fatal message is collected (see `defer_startup_fatal!`); consumed by [`take_startup_fatal`] at the terminal init point.
+    has_fatal: bool,
+
+    /// Message keys already emitted via the `once`/`once_per` flags, so each is shown only once. Keys are namespaced per level (`w`/`e`/`f`),
+    /// with `:` for an explicit ID and `@` for an implicit call site, to avoid collisions. `once_per` appends `#` and the runtime key.
+    once_emitted: std::collections::HashSet<std::borrow::Cow<'static, str>>,
+}
 
 /// A message to be displayed in the Godot editor once UI is ready.
 struct StartupMessage {
@@ -146,12 +180,14 @@ struct StartupMessage {
     level: StartupMessageLevel,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StartupMessageLevel {
-    /// Warning with an ID that can be suppressed via `GDRUST_SUPPRESSED_WARNINGS`.
-    Warn { id: &'static str },
+    /// Warning, suppressible via `GDRUST_SUPPRESSED_WARNINGS` if it carries an ID.
+    Warn,
     /// Error that cannot be suppressed.
     Error,
+    /// Like `Error`, but also marks the process for termination at the terminal init point (unless in the editor).
+    Fatal,
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
@@ -193,11 +229,6 @@ impl GdextRuntimeMetadata {
     }
 }
 
-// SAFETY: The `string` pointer in `godot_version` is only ever read from while the struct exists, so we cannot have any race conditions.
-unsafe impl Sync for GdextRuntimeMetadata {}
-// SAFETY: See `Sync` impl safety doc.
-unsafe impl Send for GdextRuntimeMetadata {}
-
 /// Initializes the library.
 ///
 /// # Safety
@@ -221,9 +252,9 @@ pub unsafe fn initialize(
     // We want to initialize the main thread ID as early as possible.
     //
     // SAFETY: We set the main thread ID exactly once here and never again.
-    #[cfg(not(wasm_nothreads))]
+    #[cfg(not(wasm_nothreads))] #[cfg_attr(published_docs, doc(cfg(not(wasm_nothreads))))]
     unsafe {
-        MAIN_THREAD_ID.set(std::thread::current().id())
+        MAIN_THREAD_ID.set(current_thread_id())
     };
 
     // Before anything else: if we run into a Godot binary that's compiled differently from gdext, proceeding would be UB -> panic.
@@ -324,6 +355,10 @@ pub unsafe fn deinitialize() {
             unsafe { MAIN_THREAD_ID.clear() };
         }
     }
+
+    // TODO: reset process-lifetime startup statics here. Hot-reload on Linux/macOS re-enters initialize() in the same process, but
+    // STARTUP_MESSAGES_FLUSHED, ONCE_EMITTED_MESSAGES, IS_EDITOR_HINT and IS_EDITOR_BINARY survive, so `once` messages never fire again
+    // and the editor-state getters report the previous session until re-populated.
 }
 
 fn safeguards_level_string() -> &'static str {
@@ -337,6 +372,8 @@ fn safeguards_level_string() -> &'static str {
 }
 
 /// Internal function to collect a message for deferred display in Godot editor UI. Called by macros.
+///
+/// Returns whether the message was accepted, i.e. neither suppressed nor already emitted under its `once` key.
 #[doc(hidden)]
 pub fn collect_startup_message(
     mut message: String,
@@ -344,24 +381,20 @@ pub fn collect_startup_message(
     file: &str,
     line: u32,
     module_path: &str,
-    once_id: Option<&'static str>,
-) {
+    id: Option<&'static str>,
+    // Dedup key: `site_id` identifies the message (explicit ID or call site), the optional `per_id` narrows it to one occurrence per runtime
+    // value, e.g. per class.
+    once: Option<(&'static str, Option<&dyn std::fmt::Display>)>,
+) -> bool {
     // Check if this warning should be suppressed (only warnings can be suppressed, not errors).
-    if let StartupMessageLevel::Warn { id } = &level {
+    if let (StartupMessageLevel::Warn, Some(id)) = (level, id) {
         if is_message_suppressed(id) {
-            return;
+            return false;
         } else {
             message = format!(
                 "{message}\n(Suppress this warning with env-var `GDRUST_SUPPRESSED_WARNINGS={id},...`)",
             );
         }
-    }
-
-    // Once-check (after suppression check).
-    if let Some(id) = once_id
-        && !ONCE_EMITTED_MESSAGES.lock().insert(id)
-    {
-        return;
     }
 
     let msg = StartupMessage {
@@ -372,22 +405,40 @@ pub fn collect_startup_message(
         level,
     };
 
-    // Check the flushed-flag while holding the lock: otherwise, a concurrent flush could drain and set the flag between our load and push,
-    // leaving the message in the queue with no further flush to deliver it. Holding the lock serializes us against the flusher.
-    let mut messages = STARTUP_MESSAGES.lock();
-    if STARTUP_MESSAGES_FLUSHED.load(std::sync::atomic::Ordering::Acquire) {
-        drop(messages);
+    // Flushed-check and push must not be interleaved with a flush; the message would stay queued with nothing left to deliver it.
+    let mut state = STARTUP_MESSAGES.lock();
+
+    if msg.level == StartupMessageLevel::Fatal {
+        state.has_fatal = true;
+    }
+
+    // After the suppression check above, so a suppressed warning does not consume the once-slot.
+    if let Some((site_id, per_id)) = once {
+        let key = match per_id {
+            Some(per_id) => std::borrow::Cow::Owned(format!("{site_id}#{per_id}")),
+            None => std::borrow::Cow::Borrowed(site_id),
+        };
+
+        if !state.once_emitted.insert(key) {
+            return false;
+        }
+    }
+
+    if state.flushed {
+        drop(state);
         print_message(&msg);
     } else {
-        messages.push(msg);
+        state.deferred.push(msg);
     }
+
+    true
 }
 
 /// Print a single message to the editor UI via the FFI interface.
 fn print_message(msg: &StartupMessage) {
     let print_fn = match msg.level {
-        StartupMessageLevel::Warn { .. } => interface_fn!(print_warning),
-        StartupMessageLevel::Error => interface_fn!(print_error),
+        StartupMessageLevel::Warn => interface_fn!(print_warning),
+        StartupMessageLevel::Error | StartupMessageLevel::Fatal => interface_fn!(print_error),
     };
 
     // SAFETY: The binding has been initialized, so we can use interface functions.
@@ -413,21 +464,27 @@ fn is_message_suppressed(id: &str) -> bool {
     }
 }
 
+/// Whether a fatal startup message has been collected (see `defer_startup_fatal!`), clearing the flag.
+///
+/// Clearing keeps a hot reload from re-evaluating fatals of a previous load (if library is not fully unloaded).
+pub fn take_startup_fatal() -> bool {
+    std::mem::take(&mut STARTUP_MESSAGES.lock().has_fatal)
+}
+
 /// Flush all deferred messages to the Godot editor. Called during `MainLoop` initialization, when editor UI is ready.
 ///
 /// After this returns, [`collect_startup_message`] switches to direct printing so late-firing sites
 /// (property accessors, `_ready` callbacks, etc.) are not silently dropped.
 pub fn print_deferred_startup_messages() {
-    let mut messages = STARTUP_MESSAGES.lock();
+    let mut state = STARTUP_MESSAGES.lock();
 
-    for msg in messages.iter() {
+    for msg in state.deferred.iter() {
         print_message(msg);
     }
-    messages.clear();
+    state.deferred.clear();
 
-    // Flip flag while holding the lock, so any collector racing with us either pushes before us
-    // (and gets flushed above) or sees the flag set (and prints directly). Either path delivers.
-    STARTUP_MESSAGES_FLUSHED.store(true, std::sync::atomic::Ordering::Release);
+    // Only after draining: a collector racing with us then either got flushed above, or prints directly.
+    state.flushed = true;
 }
 
 fn print_preamble(version: GDExtensionGodotVersion) {
@@ -473,9 +530,9 @@ pub unsafe fn load_class_method_table(api_level: InitLevel) {
         InitLevel::Core => {
             // SAFETY: The interface has been initialized and this function hasn't been called before.
             unsafe {
-                #[cfg(feature = "codegen-lazy-fptrs")]
+                #[cfg(feature = "codegen-lazy-fptrs")] #[cfg_attr(published_docs, doc(cfg(feature = "codegen-lazy-fptrs")))]
                 initialize_class_core_method_table(ClassCoreMethodTable::load());
-                #[cfg(not(feature = "codegen-lazy-fptrs"))]
+                #[cfg(not(feature = "codegen-lazy-fptrs"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-lazy-fptrs"))))]
                 initialize_class_core_method_table(ClassCoreMethodTable::load(
                     interface,
                     &mut string_names,
@@ -487,10 +544,10 @@ pub unsafe fn load_class_method_table(api_level: InitLevel) {
         InitLevel::Servers => {
             // SAFETY: The interface has been initialized and this function hasn't been called before.
             unsafe {
-                #[cfg(feature = "codegen-lazy-fptrs")]
-                initialize_class_server_method_table(ClassServersMethodTable::load());
-                #[cfg(not(feature = "codegen-lazy-fptrs"))]
-                initialize_class_server_method_table(ClassServersMethodTable::load(
+                #[cfg(feature = "codegen-lazy-fptrs")] #[cfg_attr(published_docs, doc(cfg(feature = "codegen-lazy-fptrs")))]
+                initialize_class_servers_method_table(ClassServersMethodTable::load());
+                #[cfg(not(feature = "codegen-lazy-fptrs"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-lazy-fptrs"))))]
+                initialize_class_servers_method_table(ClassServersMethodTable::load(
                     interface,
                     &mut string_names,
                 ));
@@ -501,9 +558,9 @@ pub unsafe fn load_class_method_table(api_level: InitLevel) {
         InitLevel::Scene => {
             // SAFETY: The interface has been initialized and this function hasn't been called before.
             unsafe {
-                #[cfg(feature = "codegen-lazy-fptrs")]
+                #[cfg(feature = "codegen-lazy-fptrs")] #[cfg_attr(published_docs, doc(cfg(feature = "codegen-lazy-fptrs")))]
                 initialize_class_scene_method_table(ClassSceneMethodTable::load());
-                #[cfg(not(feature = "codegen-lazy-fptrs"))]
+                #[cfg(not(feature = "codegen-lazy-fptrs"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-lazy-fptrs"))))]
                 initialize_class_scene_method_table(ClassSceneMethodTable::load(
                     interface,
                     &mut string_names,
@@ -529,9 +586,9 @@ pub unsafe fn load_class_method_table(api_level: InitLevel) {
         InitLevel::Editor => {
             // SAFETY: The interface has been initialized and this function hasn't been called before.
             unsafe {
-                #[cfg(feature = "codegen-lazy-fptrs")]
+                #[cfg(feature = "codegen-lazy-fptrs")] #[cfg_attr(published_docs, doc(cfg(feature = "codegen-lazy-fptrs")))]
                 initialize_class_editor_method_table(ClassEditorMethodTable::load());
-                #[cfg(not(feature = "codegen-lazy-fptrs"))]
+                #[cfg(not(feature = "codegen-lazy-fptrs"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-lazy-fptrs"))))]
                 initialize_class_editor_method_table(ClassEditorMethodTable::load(
                     interface,
                     &mut string_names,
@@ -599,7 +656,8 @@ pub unsafe fn godot_has_feature(
 ///
 /// # Panics
 /// - If it is called before the engine bindings have been initialized.
-#[cfg(not(wasm_nothreads))]
+#[cfg(not(wasm_nothreads))] #[cfg_attr(published_docs, doc(cfg(not(wasm_nothreads))))]
+#[inline(always)] // Called on every FFI call through is_main_thread(). The assert's panic path stays outlined.
 pub fn main_thread_id() -> std::thread::ThreadId {
     assert!(
         MAIN_THREAD_ID.is_initialized(),
@@ -616,10 +674,11 @@ pub fn main_thread_id() -> std::thread::ThreadId {
 ///
 /// # Panics
 /// - If it is called before the engine bindings have been initialized.
+#[inline(always)] // Trivial forwarder, cheap to inline at call-site.
 pub fn is_main_thread() -> bool {
     #[cfg(not(wasm_nothreads))]
     {
-        std::thread::current().id() == main_thread_id()
+        current_thread_id() == main_thread_id()
     }
 
     #[cfg(wasm_nothreads)]
@@ -730,7 +789,7 @@ pub unsafe fn discover_main_thread() {
             return;
         }
 
-        let thread_id = std::thread::current().id();
+        let thread_id = current_thread_id();
 
         // SAFETY: initialize must have already been called before this function is called. By clearing and setting the cell again we can reinitialize it.
         unsafe {
@@ -749,13 +808,13 @@ pub unsafe fn discover_main_thread() {
 pub unsafe fn classdb_construct_object(
     class_name: GDExtensionConstStringNamePtr,
 ) -> GDExtensionObjectPtr {
-    #[cfg(before_api = "4.4")]
+    #[cfg(before_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.4")))]
     let f = interface_fn!(classdb_construct_object);
 
-    #[cfg(all(since_api = "4.4", before_api = "4.7"))]
+    #[cfg(all(since_api = "4.4", before_api = "4.7"))] #[cfg_attr(published_docs, doc(cfg(all(since_api = "4.4", before_api = "4.7"))))]
     let f = interface_fn!(classdb_construct_object2);
 
-    #[cfg(since_api = "4.7")]
+    #[cfg(since_api = "4.7")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.7")))]
     let f = interface_fn!(classdb_construct_object3);
 
     // SAFETY: function pointer is valid since binding is initialized; class_name validity is upheld by caller.
@@ -779,7 +838,7 @@ macro_rules! builtin_fn {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! builtin_call {
-        ($name:ident ( $($args:expr_2021),* $(,)? )) => {
+        ($name:ident ( $($args:expr),* $(,)? )) => {
             ($crate::builtin_lifecycle_api().$name)( $($args),* )
         };
     }
@@ -796,6 +855,47 @@ macro_rules! interface_fn {
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 // Deferred editor message macros
 
+/// Shared body of the `defer_startup_*` macros: parses the optional `once;` and `id:` prefixes.
+///
+/// `$level` is the [`StartupMessageLevel`] variant, `$ns` a per-level namespace for once-keys, to avoid collisions between levels.
+/// `file!()`/`line!()` resolve to the outermost call site, so nesting does not affect the reported location.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __defer_startup_message {
+    ($level:ident, $ns:literal, once_per: $per_id:expr; id: $id:literal, $($fmt:tt)+) => {
+        $crate::__defer_startup_message!(@emit $level, Some($id),
+            Some((concat!($ns, ":", $id), Some(&$per_id as &dyn std::fmt::Display))), $($fmt)+)
+    };
+    ($level:ident, $ns:literal, once_per: $per_id:expr; $($fmt:tt)+) => {
+        $crate::__defer_startup_message!(@emit $level, None,
+            Some((concat!($ns, "@", file!(), ":", line!()), Some(&$per_id as &dyn std::fmt::Display))), $($fmt)+)
+    };
+    ($level:ident, $ns:literal, once; id: $id:literal, $($fmt:tt)+) => {
+        $crate::__defer_startup_message!(@emit $level, Some($id), Some((concat!($ns, ":", $id), None)), $($fmt)+)
+    };
+    ($level:ident, $ns:literal, once; $($fmt:tt)+) => {
+        $crate::__defer_startup_message!(@emit $level, None, Some((concat!($ns, "@", file!(), ":", line!()), None)), $($fmt)+)
+    };
+    ($level:ident, $ns:literal, id: $id:literal, $($fmt:tt)+) => {
+        $crate::__defer_startup_message!(@emit $level, Some($id), None, $($fmt)+)
+    };
+    ($level:ident, $ns:literal, $($fmt:tt)+) => {
+        $crate::__defer_startup_message!(@emit $level, None, None, $($fmt)+)
+    };
+
+    (@emit $level:ident, $id:expr, $once:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        $crate::collect_startup_message(
+            format!($fmt $(, $args)*),
+            $crate::StartupMessageLevel::$level,
+            file!(),
+            line!(),
+            module_path!(),
+            $id,
+            $once,
+        )
+    };
+}
+
 /// Store a warning for display in Godot editor UI.
 ///
 /// Messages appear in the Godot editor's _Output_ tab: queued before `MainLoop` init and flushed
@@ -809,32 +909,25 @@ macro_rules! interface_fn {
 /// defer_startup_warn!(id: "FeatureDeprecated", "Feature X is deprecated");
 /// // One-time warning only:
 /// defer_startup_warn!(once; id: "BadCond", "A runtime condition is bad");
+/// // One-time warning per runtime key, e.g. per class:
+/// # let class_id = "MyClass";
+/// defer_startup_warn!(once_per: class_id; id: "BadCond", "Class {class_id} is bad");
 /// # }
 /// ```
+///
+/// Evaluates to `bool`: whether the warning was accepted, i.e. neither suppressed nor already emitted. Useful to gate extra diagnostics.
 #[macro_export]
 macro_rules! defer_startup_warn {
-    (once; id: $id:literal, $fmt:literal $(, $args:expr_2021)* $(,)?) => {{
-        let message = format!($fmt $(, $args)*);
-        $crate::collect_startup_message(
-            message,
-            $crate::StartupMessageLevel::Warn { id: $id },
-            file!(),
-            line!(),
-            module_path!(),
-            Some(concat!("w:", $id)),
-        );
-    }};
-    (id: $id:literal, $fmt:literal $(, $args:expr_2021)* $(,)?) => {{
-        let message = format!($fmt $(, $args)*);
-        $crate::collect_startup_message(
-            message,
-            $crate::StartupMessageLevel::Warn { id: $id },
-            file!(),
-            line!(),
-            module_path!(),
-            None,
-        );
-    }};
+    // Only the `id:` forms; warnings need an ID for suppression.
+    (once_per: $per_id:expr; id: $($tt:tt)+) => {
+        $crate::__defer_startup_message!(Warn, "w", once_per: $per_id; id: $($tt)+)
+    };
+    (once; id: $($tt:tt)+) => {
+        $crate::__defer_startup_message!(Warn, "w", once; id: $($tt)+)
+    };
+    (id: $($tt:tt)+) => {
+        $crate::__defer_startup_message!(Warn, "w", id: $($tt)+)
+    };
 }
 
 /// Store an error for display in Godot editor UI.
@@ -852,41 +945,26 @@ macro_rules! defer_startup_warn {
 /// defer_startup_error!(once; "A runtime condition is bad");
 /// // One-time error, deduplicated by explicit ID (shared across call sites):
 /// defer_startup_error!(once; id: "InitFail", "Failed to initialize: {reason}");
+/// // One-time error per runtime key, e.g. per class; the key must implement `Display`:
+/// # let class_id = "MyClass";
+/// defer_startup_error!(once_per: class_id; "Class {class_id} failed: {reason}");
 /// # }
 /// ```
+///
+/// Evaluates to `bool`: whether the error was accepted, i.e. not already emitted under its `once` key.
 #[macro_export]
 macro_rules! defer_startup_error {
-    (once; id: $id:literal, $fmt:literal $(, $args:expr_2021)* $(,)?) => {{
-        let message = format!($fmt $(, $args)*);
-        $crate::collect_startup_message(
-            message,
-            $crate::StartupMessageLevel::Error,
-            file!(),
-            line!(),
-            module_path!(),
-            Some(concat!("e:", $id)),
-        );
-    }};
-    (once; $fmt:literal $(, $args:expr_2021)* $(,)?) => {{
-        let message = format!($fmt $(, $args)*);
-        $crate::collect_startup_message(
-            message,
-            $crate::StartupMessageLevel::Error,
-            file!(),
-            line!(),
-            module_path!(),
-            Some(concat!("e@", file!(), ":", line!())),
-        );
-    }};
-    ($fmt:literal $(, $args:expr_2021)* $(,)?) => {{
-        let message = format!($fmt $(, $args)*);
-        $crate::collect_startup_message(
-            message,
-            $crate::StartupMessageLevel::Error,
-            file!(),
-            line!(),
-            module_path!(),
-            None,
-        );
-    }};
+    ($($tt:tt)+) => {
+        $crate::__defer_startup_message!(Error, "e", $($tt)+)
+    };
+}
+
+/// Store a fatal error for display in the Godot editor UI, and mark the process for termination.
+///
+/// Like [`defer_startup_error!`], but once all errors are collected (in MainLoop init), godot-rust aborts the process (except in editor).
+#[macro_export]
+macro_rules! defer_startup_fatal {
+    ($($tt:tt)+) => {
+        $crate::__defer_startup_message!(Fatal, "f", $($tt)+)
+    };
 }

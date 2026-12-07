@@ -19,6 +19,76 @@ use godot::sys::Global;
 
 use crate::framework::itest;
 
+#[itest(async)]
+fn signal_fork_deferred_connections(
+    ctx: &crate::framework::TestContext,
+) -> godot::task::TaskHandle {
+    let emitter = Emitter::new_alloc();
+    let receiver = Emitter::new_alloc();
+    let tracker = Rc::new(Cell::new(0));
+    let captured = tracker.clone();
+    emitter
+        .signals()
+        .signal_int()
+        .connect_deferred(move |value| captured.set(value));
+    emitter
+        .signals()
+        .signal_int()
+        .connect_self_deferred(Emitter::self_receive);
+    emitter
+        .signals()
+        .signal_int()
+        .connect_other_deferred(&receiver, Emitter::self_receive);
+    emitter.signals().signal_int().emit(42);
+    assert_eq!(tracker.get(), 0);
+    assert_eq!(emitter.bind().last_received_int, 0);
+    assert_eq!(receiver.bind().last_received_int, 0);
+
+    let tree = ctx.scene_tree.get_tree();
+    godot::task::spawn(async move {
+        tree.signals().process_frame().to_future().await;
+        assert_eq!(tracker.get(), 42);
+        assert_eq!(emitter.bind().last_received_int, 42);
+        assert_eq!(receiver.bind().last_received_int, 42);
+        receiver.free();
+        emitter.free();
+    })
+}
+
+#[itest]
+fn signal_fork_deferred_self_does_not_retain_refcounted() {
+    let object = RefCounted::new_gd();
+    object
+        .signals()
+        .script_changed()
+        .connect_self_deferred(|_this| {});
+    assert_eq!(object.get_reference_count(), 1);
+}
+
+#[itest(async)]
+fn signal_fork_deferred_skips_destroyed_receiver(
+    ctx: &crate::framework::TestContext,
+) -> godot::task::TaskHandle {
+    let emitter = Emitter::new_alloc();
+    let receiver = Emitter::new_alloc();
+    let tracker = Rc::new(Cell::new(false));
+    let captured = tracker.clone();
+    emitter
+        .signals()
+        .signal_int()
+        .connect_other_deferred(&receiver, move |_this, _value| captured.set(true));
+    emitter.signals().signal_int().emit(42);
+    receiver.free();
+
+    let tree = ctx.scene_tree.get_tree();
+    godot::task::spawn(async move {
+        tree.signals().process_frame().to_future().await;
+        assert!(!tracker.get());
+        assert!(emitter.get_signal_connection_list("signal_int").is_empty());
+        emitter.free();
+    })
+}
+
 #[itest]
 fn signal_basic_connect_emit() {
     let mut emitter = Emitter::new_alloc();

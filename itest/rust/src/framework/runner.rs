@@ -15,7 +15,7 @@ use godot::register::{GodotClass, godot_api};
 
 use super::AsyncRustTestCase;
 use crate::framework::{
-    BenchResult, RustBenchmark, RustTestCase, TestContext, bencher, passes_filter,
+    BenchResult, RustBenchmark, RustTestCase, TestContext, bencher, is_anchor, passes_filter,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -30,7 +30,6 @@ struct TestStats {
 #[class(init)]
 pub struct IntegrationTests {
     stats: TestStats,
-    focused_run: bool,
 }
 
 #[godot_api]
@@ -63,7 +62,6 @@ impl IntegrationTests {
 
         let rust_focused = rust_test_cases.focused_run;
         let focused = rust_focused || gdscript_focused;
-        self.focused_run = focused;
 
         // If the other side is focused (and this side is not), skip this side entirely.
         let run_rust = !gdscript_focused || rust_focused;
@@ -151,19 +149,14 @@ impl IntegrationTests {
         cfg!(feature = "codegen-full")
     }
 
+    /// Returns whether all benchmarks completed without error.
     #[allow(clippy::uninlined_format_args)]
     #[func]
-    fn run_all_benchmarks(&mut self, scene_tree: Gd<Node>) {
-        if self.focused_run {
-            println!("  Benchmarks skipped (focused run).");
-            return;
-        }
+    fn run_all_benchmarks(&mut self, scene_tree: Gd<Node>, filters: VarArray) -> bool {
+        println!("\n{}Run{} Godot benchmarks...", FMT_CYAN_BOLD, FMT_END);
 
-        println!("\n\n{}Run{} Godot benchmarks...", FMT_CYAN_BOLD, FMT_END);
-
-        self.warn_if_debug();
-
-        let (benchmarks, rust_file_count) = super::collect_rust_benchmarks();
+        let filters: Vec<String> = filters.iter_shared().map(|v| v.to::<String>()).collect();
+        let (benchmarks, rust_file_count) = super::collect_rust_benchmarks(filters.as_slice());
         println!(
             "  Rust: found {} benchmarks in {} files.",
             benchmarks.len(),
@@ -171,9 +164,11 @@ impl IntegrationTests {
         );
 
         let clock = Instant::now();
-        self.run_rust_benchmarks(benchmarks, scene_tree);
+        let results = self.run_rust_benchmarks(&benchmarks, scene_tree);
         let total_time = clock.elapsed();
-        self.conclude_benchmarks(total_time);
+
+        self.print_rust_benchmarks(&benchmarks, &results);
+        self.conclude_benchmarks(&benchmarks, &results, total_time)
     }
 
     fn warn_if_debug(&self) {
@@ -188,7 +183,7 @@ impl IntegrationTests {
         };
 
         if let Some(what) = what {
-            println!("{FMT_YELLOW}  Warning: {what}, benchmarks may not be expressive.{FMT_END}");
+            println!("{FMT_YELLOW}Warning: {what}, benchmarks may not be expressive.{FMT_END}");
         }
     }
 
@@ -381,28 +376,85 @@ impl IntegrationTests {
         }
     }
 
-    fn run_rust_benchmarks(&mut self, benchmarks: Vec<RustBenchmark>, _scene_tree: Gd<Node>) {
+    /// Returns the merged result of each benchmark, in the order they were passed in.
+    fn run_rust_benchmarks(
+        &mut self,
+        benchmarks: &[RustBenchmark],
+        _scene_tree: Gd<Node>,
+    ) -> Vec<BenchResult> {
         // let ctx = TestContext { scene_tree };
 
-        print!("\n{FMT_CYAN}{space}", space = " ".repeat(36));
+        // Passes are interleaved rather than run back-to-back per benchmark, so that a transient hits all benchmarks alike.
+        // Nothing is printed during measurement, as the output is grouped per benchmark, not per pass.
+        let mut passes: Vec<Vec<BenchResult>> = (0..benchmarks.len()).map(|_| vec![]).collect();
+        for _ in 0..bencher::PASSES {
+            for (bench, results) in benchmarks.iter().zip(passes.iter_mut()) {
+                results.push(run_rust_benchmark(bench));
+            }
+        }
+
+        passes.into_iter().map(merge_bench_passes).collect()
+    }
+
+    fn print_rust_benchmarks(&self, benchmarks: &[RustBenchmark], results: &[BenchResult]) {
+        // Padding must match print_bench_pre()'s prefix: "   -- " + name + " ...".
+        let prefix_width = 6 + COL_W_NAME + 4;
+        print!("\n{FMT_CYAN}{space}", space = " ".repeat(prefix_width));
         for metrics in bencher::metrics() {
-            print!("{metrics:>13}");
+            let header = format!("{metrics} [ns]");
+            print!(" {header:>width$}", width = COL_W_TIME + COL_W_DECIMAL);
         }
         print!("{FMT_END}");
 
         let mut last_file = None;
-        for bench in benchmarks {
+        for (bench, result) in benchmarks.iter().zip(results) {
             print_bench_pre(bench.name, bench.file, last_file.as_deref());
             last_file = Some(bench.file.to_string());
 
-            let result = (bench.function)();
             print_bench_post(result);
         }
     }
 
-    fn conclude_benchmarks(&self, total_time: Duration) {
+    /// Returns whether all benchmarks succeeded.
+    fn conclude_benchmarks(
+        &self,
+        benchmarks: &[RustBenchmark],
+        results: &[BenchResult],
+        total_time: Duration,
+    ) -> bool {
         let secs = total_time.as_secs_f32();
         println!("\nBenchmarks completed in {secs:.2}s.");
+
+        // Anchors measure plain Rust code, so their spread is what this machine adds to every other number in the table.
+        // Only within one run: code layout is fixed per binary, so a build-to-build comparison needs the anchors' absolute times.
+        let mut floor: Option<f64> = None;
+        for (bench, result) in benchmarks.iter().zip(results) {
+            let Ok(measured) = result else { continue };
+
+            if is_anchor(bench.name) && measured.pass_spread.is_finite() {
+                floor = Some(floor.unwrap_or(0.0).max(measured.pass_spread));
+            }
+        }
+
+        if let Some(floor) = floor {
+            let percent = floor * 100.0;
+            println!(
+                "  Run-to-run floor (anchors): {percent:.1}%; smaller differences within this run mean nothing."
+            );
+            println!(
+                "  Comparing two builds: benchmark diff < anchor diff means noise, not a real change."
+            );
+            println!();
+        }
+
+        let failed_count = results.iter().filter(|result| result.is_err()).count();
+        if failed_count > 0 {
+            println!("  {FMT_RED}{failed_count} benchmark(s) failed.{FMT_END}");
+        }
+
+        self.warn_if_debug(); // Printed last, before check.sh warnings.
+
+        failed_count == 0
     }
 
     fn update_stats(
@@ -424,6 +476,11 @@ impl IntegrationTests {
     }
 }
 
+// Column widths for benchmark table.
+const COL_W_NAME: usize = 30;
+const COL_W_TIME: usize = 11;
+const COL_W_DECIMAL: usize = 3;
+
 // For more colors, see https://stackoverflow.com/a/54062826
 // To experiment with colors, add `rand` dependency and add following code above.
 //     use rand::seq::SliceRandom;
@@ -432,7 +489,8 @@ impl IntegrationTests {
 const FMT_CYAN_BOLD: &str = "\x1b[36;1;1m";
 const FMT_CYAN: &str = "\x1b[36m";
 const FMT_GREEN: &str = "\x1b[32m";
-const FMT_YELLOW: &str = "\x1b[33m";
+const FMT_YELLOW: &str = "\x1b[33m"; // sometimes orange.
+const FMT_YELLOW_BRIGHT: &str = "\x1b[93m";
 const FMT_RED: &str = "\x1b[31m";
 const FMT_END: &str = "\x1b[0m";
 
@@ -443,12 +501,31 @@ fn run_rust_test(test: &RustTestCase, ctx: &TestContext) -> TestOutcome {
 
     // This will appear in all panics, but those inside expect_panic() are suppressed.
     // So the "itest failed" message will only appear for unexpected panics, where tests indeed fail.
-    let err_context = || format!("itest `{}` failed", test.name);
+    let err_context = format!("itest `{}` failed", test.name);
 
     // Explicit type to prevent tests from returning a value.
-    let success: Result<(), _> = godot::private::handle_panic(err_context, || (test.function)(ctx));
+    let success: Result<(), _> =
+        godot::private::handle_panic(&err_context, || (test.function)(ctx));
 
     TestOutcome::from_bool(success.is_ok())
+}
+
+/// Merges the passes of one benchmark, propagating the first error if any pass failed.
+fn merge_bench_passes(passes: Vec<BenchResult>) -> BenchResult {
+    passes
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map(bencher::merge_passes)
+}
+
+/// A panicking benchmark is turned into an `Err`, so it fails the run instead of unwinding into Godot.
+fn run_rust_benchmark(bench: &RustBenchmark) -> BenchResult {
+    let err_context = format!("benchmark `{}` failed", bench.name);
+
+    match godot::private::handle_panic(&err_context, bench.function) {
+        Ok(result) => result,
+        Err(_) => Err("panicked".to_string()),
+    }
 }
 
 fn run_async_rust_test(
@@ -461,9 +538,9 @@ fn run_async_rust_test(
     }
 
     // Explicit type to prevent tests from returning a value
-    let err_context = || format!("itest `{}` failed", test.name);
+    let err_context = format!("itest `{}` failed", test.name);
     let success: Result<godot::task::TaskHandle, _> =
-        godot::private::handle_panic(err_context, || (test.function)(ctx));
+        godot::private::handle_panic(&err_context, || (test.function)(ctx));
 
     let Ok(task_handle) = success else {
         return on_test_finished(TestOutcome::Failed);
@@ -554,20 +631,48 @@ fn print_test_post(test_case: &str, outcome: TestOutcome) {
 fn print_bench_pre(benchmark: &str, bench_file: &str, last_file: Option<&str>) {
     print_file_header(bench_file, last_file);
 
-    let benchmark = if benchmark.len() > 26 {
-        &benchmark[..26]
+    let benchmark = if benchmark.len() > COL_W_NAME {
+        &benchmark[..COL_W_NAME]
     } else {
         benchmark
     };
 
-    print!("   -- {benchmark:<26} ...");
+    print!("   -- {benchmark:<COL_W_NAME$} ...");
 }
 
-fn print_bench_post(result: BenchResult) {
+/// Formats nanoseconds, grouping digits by thousands. Decimals only below 100ns, where they still carry information.
+fn format_time(nanos: f64) -> String {
+    let decimals = match nanos {
+        n if n < 10.0 => 2,
+        n if n < 100.0 => 1,
+        _ => 0,
+    };
+
+    let text = format!("{nanos:.decimals$}");
+    let (integer, fraction) = match text.split_once('.') {
+        Some((integer, fraction)) => (integer, format!(".{fraction}")),
+        None => (text.as_str(), String::new()),
+    };
+
+    let mut grouped = String::new();
+    for (i, digit) in integer.chars().enumerate() {
+        if i > 0 && (integer.len() - i) % 3 == 0 {
+            grouped.push('\'');
+        }
+        grouped.push(digit);
+    }
+
+    format!("{grouped:>COL_W_TIME$}{fraction:<COL_W_DECIMAL$}")
+}
+
+fn print_bench_post(result: &BenchResult) {
     match result {
         Ok(measured) => {
             for stat in measured.stats.iter() {
-                print!(" {:>10.3}μs", stat.as_nanos() as f64 / 1000.0);
+                print!(" {}", format_time(*stat));
+            }
+            if measured.noisy {
+                print!("    {FMT_YELLOW_BRIGHT}~noisy{FMT_END}");
             }
         }
         Err(msg) => {

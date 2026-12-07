@@ -294,15 +294,21 @@ impl BuiltinVariant {
     ) -> Self {
         let builtin_class;
         let godot_original_name;
+        let has_destructor;
 
         // Nil, int, float etc. are not represented by a BuiltinVariant.
         // Object has no BuiltinClass, but still gets its BuiltinVariant instance.
         if let Some(json_builtin) = json_builtin_class {
+            has_destructor = json_builtin.has_destructor;
             godot_original_name = json_builtin.name.clone();
             builtin_class = BuiltinClass::from_json(json_builtin, ctx);
         } else {
-            assert_eq!(json_variant_enumerator_name, "OBJECT");
+            assert_eq!(
+                json_variant_enumerator_name, "OBJECT",
+                "variant type {json_variant_enumerator_name:?} has no builtin class entry in the JSON"
+            );
 
+            has_destructor = true; // Object requires ref-count management.
             builtin_class = None;
             godot_original_name = "Object".to_string();
         };
@@ -313,6 +319,7 @@ impl BuiltinVariant {
             godot_snake_name: conv::to_snake_case(json_variant_enumerator_name),
             builtin_class,
             variant_type_ord: json_variant_enumerator_ord,
+            has_destructor,
         }
     }
 }
@@ -519,7 +526,7 @@ impl ClassMethod {
 
         // Hash for virtual methods is available from Godot 4.4, see https://github.com/godotengine/godot/pull/100674.
         let direction = FnDirection::Virtual {
-            #[cfg(since_api = "4.4")]
+            #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
             hash: {
                 let hash_i64 = method.hash.unwrap_or_else(|| {
                     panic!(
@@ -565,11 +572,11 @@ impl ClassMethod {
         };
 
         // Since Godot 4.4, GDExtension advertises whether virtual methods have a default implementation or are required to be overridden.
-        #[cfg(before_api = "4.4")]
-        let is_virtual_required =
-            special_cases::is_virtual_method_required(&class_name, &method.name);
+        #[cfg(before_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.4")))]
+        let is_virtual_required = method.is_virtual
+            && special_cases::is_virtual_method_required(&class_name, &method.name);
 
-        #[cfg(since_api = "4.4")]
+        #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
         #[allow(clippy::let_and_return)]
         let is_virtual_required = method.is_virtual && {
             // Evaluate this always first (before potential manual overrides), to detect mistakes in spec.
@@ -659,7 +666,7 @@ impl ClassMethod {
             return rust_name;
         }
 
-        // In general, just rlemove leading underscore from virtual method names.
+        // In general, just remove leading underscore from virtual method names.
         godot_method_name
             .strip_prefix('_')
             .unwrap_or(godot_method_name)

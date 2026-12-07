@@ -93,7 +93,7 @@ impl ConvertError {
         ErasedConvertError::from(self)
     }
 
-    #[cfg(before_api = "4.4")]
+    #[cfg(before_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.4")))]
     pub(crate) fn kind(&self) -> &ErrorKind {
         &self.kind
     }
@@ -187,11 +187,11 @@ pub enum FromGodotError {
     BadArrayType(ArrayMismatch),
 
     /// Destination `Dictionary<K, V>` has different types than source's runtime types.
-    #[cfg(since_api = "4.4")]
+    #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
     BadDictionaryType(DictionaryMismatch),
 
     /// Special case of `BadArrayType` where a custom int type such as `i8` cannot hold a dynamic `i64` value.
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     BadArrayTypeInt {
         expected_int_type: &'static str,
         value: i64,
@@ -227,10 +227,10 @@ impl fmt::Display for FromGodotError {
         match self {
             Self::BadArrayType(mismatch) => write!(f, "{mismatch}"),
 
-            #[cfg(since_api = "4.4")]
+            #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
             Self::BadDictionaryType(mismatch) => write!(f, "{mismatch}"),
 
-            #[cfg(safeguards_strict)]
+            #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
             Self::BadArrayTypeInt {
                 expected_int_type,
                 value,
@@ -274,19 +274,11 @@ pub struct ArrayMismatch {
 impl fmt::Display for ArrayMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ArrayMismatch { expected, actual } = self;
-
-        if expected.variant_type() != actual.variant_type() {
-            return write!(f, "expected array of type {expected:?}, got {actual:?}");
-        }
-
-        let exp_class = format!("{expected:?}");
-        let act_class = format!("{actual:?}");
-
-        write!(f, "expected array of type {exp_class}, got {act_class}")
+        write!(f, "expected array of type {expected:?}, got {actual:?}")
     }
 }
 
-#[cfg(since_api = "4.4")]
+#[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
 #[derive(Eq, PartialEq, Debug)]
 pub struct DictionaryMismatch {
     pub expected_key: ElementType,
@@ -295,7 +287,7 @@ pub struct DictionaryMismatch {
     pub actual_value: ElementType,
 }
 
-#[cfg(since_api = "4.4")]
+#[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
 impl fmt::Display for DictionaryMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let DictionaryMismatch {

@@ -11,8 +11,10 @@ use std::fmt;
 use godot_ffi as sys;
 use sys::{ExtVariantType, GodotFfi, ffi_methods};
 
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
+use crate::builtin::inner;
 use crate::builtin::math::{GlamConv, GlamType};
-use crate::builtin::{RVec3, Vector3, Vector3Axis, inner, real};
+use crate::builtin::{RVec3, Vector3, Vector3Axis, real};
 
 /// Vector used for 3D math using integer coordinates.
 ///
@@ -42,7 +44,7 @@ use crate::builtin::{RVec3, Vector3, Vector3Axis, inner, real};
 /// | 3D        | [`Vector3`][crate::builtin::Vector3] | **`Vector3i`**                         |
 /// | 4D        | [`Vector4`][crate::builtin::Vector4] | [`Vector4i`][crate::builtin::Vector4i] |
 ///
-/// <br>You can convert to `Vector3` using [`cast_float()`][Self::cast_float].
+/// <br>You can convert to `Vector3` using [`to_vector3()`][Self::to_vector3].
 ///
 /// # Godot docs
 ///
@@ -72,7 +74,7 @@ impl_vector_fns!(Vector3i, glam::IVec3, i32, (x, y, z));
 
 /// # Specialized `Vector3i` functions
 impl Vector3i {
-    inline_impl_integer_vector_fns!(Vector3, x, y, z);
+    inline_impl_integer_vector_fns!(Vector3, to_vector3, x, y, z);
 
     /// Converts `self` to the corresponding [`real`] `glam` type.
     #[doc(hidden)]
@@ -81,6 +83,7 @@ impl Vector3i {
         RVec3::new(self.x as real, self.y as real, self.z as real)
     }
 
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     #[doc(hidden)]
     #[inline]
     pub fn as_inner(&self) -> inner::InnerVector3i<'_> {
@@ -125,7 +128,7 @@ impl GlamConv for Vector3i {
     type Glam = glam::IVec3;
 }
 
-#[cfg(test)]
+#[cfg(test)] #[cfg_attr(published_docs, doc(cfg(test)))]
 mod test {
     use super::*;
 
@@ -137,7 +140,7 @@ mod test {
         assert_eq!(a.coord_max(b), Vector3i::new(1, 5, 5));
     }
 
-    #[cfg(feature = "serde")]
+    #[cfg(feature = "serde")] #[cfg_attr(published_docs, doc(cfg(feature = "serde")))]
     #[test]
     fn serde_roundtrip() {
         let vector = Vector3i::default();

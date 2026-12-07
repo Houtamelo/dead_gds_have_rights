@@ -10,7 +10,7 @@ class_name GDScriptTestRunner
 
 func _ready():
 	# Don't run tests when opened in the editor, unless it's headless mode (-e --headless).
-	# When editor tests are run, we skip GDScript suites and benchmarks -- they aren't editor-specific.
+	# When editor tests are run, we skip GDScript suites -- they aren't editor-specific.
 	var editor_only_run := false
 	if Engine.is_editor_hint():
 		if DisplayServer.get_name() == 'headless':
@@ -24,18 +24,24 @@ func _ready():
 	await get_tree().physics_frame
 
 	var allow_focus := true
+	var bench_only := false
 	var filters: Array = []
 	var unrecognized_args: Array = []
 	for arg in OS.get_cmdline_user_args():
 		match arg:
 			"--disallow-focus":
 				allow_focus = false
+			"--bench-only":
+				bench_only = true
 			_:
 				if not arg.begins_with("[") or not arg.ends_with("]"):
 					unrecognized_args.push_back(arg)
 
-				var args = arg.lstrip("[").rstrip("]").split(",")
-				filters.append_array(args)
+				# Empty entries are dropped, so that an unfiltered run has no filters at all: "[]" would otherwise split into one empty
+				# string, which matches everything but is not an empty filter list.
+				for filter in arg.lstrip("[").rstrip("]").split(","):
+					if not filter.is_empty():
+						filters.push_back(filter)
 
 	if unrecognized_args:
 		push_error("Unrecognized arguments: ", unrecognized_args)
@@ -43,6 +49,12 @@ func _ready():
 		return
 
 	var rust_runner = IntegrationTests.new()
+
+	# Benchmarks don't depend on the test run; skip it, so their output isn't buried under hundreds of test lines.
+	if bench_only:
+		var bench_success: bool = rust_runner.run_all_benchmarks(self, filters)
+		get_tree().quit(0 if bench_success else 1)
+		return
 
 	var gdscript_suites: Array = [] if editor_only_run else [
 		load("res://ManualFfiTests.gd").new(),
@@ -64,12 +76,8 @@ func _ready():
 
 	var property_tests = load("res://gen/GenPropertyTests.gd").new()
 
-	# Run benchmarks after all synchronous and asynchronous tests have completed.
-	# Skipped in editor-only mode -- benchmarks are not editor-specific.
-	var run_benchmarks = func (success: bool):
-		if success and not editor_only_run:
-			rust_runner.run_all_benchmarks(self)
-
+	# Benchmarks are not part of itest, they can be run with `./check.sh bench` command (forwards `--bench-only` to Godot).
+	var on_tests_finished = func (success: bool):
 		var exit_code: int = 0 if success else 1
 		get_tree().quit(exit_code)
 
@@ -81,7 +89,7 @@ func _ready():
 		self,
 		filters,
 		property_tests,
-		run_benchmarks
+		on_tests_finished
 	)
 
 

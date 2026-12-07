@@ -13,13 +13,12 @@ use sys::{ExtVariantType, GodotFfi, ffi_methods};
 
 use crate::builtin::{AnyArray, CowStr, StringName, Variant, inner};
 use crate::meta::{GodotType, ToGodot};
-use crate::obj::bounds::DynMemory;
-use crate::obj::{Bounds, Gd, GodotClass, InstanceId, Singleton};
+use crate::obj::{Gd, GodotClass, InstanceId, Singleton};
 use crate::{classes, meta};
 
-#[cfg(before_api = "4.3")]
+#[cfg(before_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.3")))]
 type CallableCustomInfo = sys::GDExtensionCallableCustomInfo;
-#[cfg(since_api = "4.3")]
+#[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
 type CallableCustomInfo = sys::GDExtensionCallableCustomInfo2;
 
 /// A `Callable` represents a function in Godot.
@@ -76,7 +75,7 @@ impl Callable {
     /// use [`from_class_static()`][Self::from_class_static] instead.
     ///
     /// _Godot equivalent: `Callable.create(Variant variant, StringName method)`_
-    #[cfg(since_api = "4.3")]
+    #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
     pub fn from_variant_method<S>(variant: &Variant, method_name: S) -> Self
     where
         S: meta::AsArg<StringName>,
@@ -92,7 +91,7 @@ impl Callable {
     ///
     /// Does not support built-in types (such as `String`), only classes. Static functions on built-in types are not supported in Godot's
     /// reflection APIs at the moment.
-    #[cfg(since_api = "4.4")]
+    #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
     pub fn from_class_static(
         class_name: impl meta::AsArg<StringName>,
         function_name: impl meta::AsArg<StringName>,
@@ -113,10 +112,10 @@ impl Callable {
             result
         };
 
-        #[cfg(feature = "experimental-threads")]
+        #[cfg(feature = "experimental-threads")] #[cfg_attr(published_docs, doc(cfg(feature = "experimental-threads")))]
         let callable = Self::from_sync_fn(callable_name, function);
 
-        #[cfg(not(feature = "experimental-threads"))]
+        #[cfg(not(feature = "experimental-threads"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "experimental-threads"))))]
         let callable = Self::from_fn(callable_name, function);
 
         callable
@@ -137,7 +136,7 @@ impl Callable {
             // Op < is only used in niche scenarios and default is usually good enough, see https://github.com/godotengine/godot/issues/81901.
             less_than_func: None,
             to_string_func: None,
-            #[cfg(since_api = "4.3")]
+            #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
             get_argument_count_func: None,
         }
     }
@@ -203,7 +202,7 @@ impl Callable {
         )
     }
 
-    #[cfg(feature = "trace")] // Test only.
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     #[doc(hidden)]
     pub fn __once_fn<F, S>(name: S, rust_function: F) -> Self
     where
@@ -243,7 +242,7 @@ impl Callable {
     ///     sum
     /// });
     /// ```
-    #[cfg(feature = "experimental-threads")]
+    #[cfg(feature = "experimental-threads")] #[cfg_attr(published_docs, doc(cfg(feature = "experimental-threads")))]
     pub fn from_sync_fn<R, F, S>(name: S, rust_function: F) -> Self
     where
         R: ToGodot,
@@ -288,7 +287,7 @@ impl Callable {
         S: Into<CowStr>,
     {
         let thread_id = if cfg!(safeguards_balanced) {
-            Some(std::thread::current().id())
+            Some(sys::current_thread_id())
         } else {
             None // Thread not checked.
         };
@@ -314,7 +313,7 @@ impl Callable {
             meta: FnWrapperHeader {
                 name,
                 name_cached: OnceLock::new(),
-                #[cfg(safeguards_balanced)]
+                #[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
                 thread_id: _thread_id,
                 linked_object_id,
             },
@@ -415,12 +414,8 @@ impl Callable {
     ///
     /// _Godot equivalent: `get_object`_
     pub fn object(&self) -> Option<Gd<classes::Object>> {
-        // Increment refcount because we're getting a reference, and `InnerCallable::get_object` doesn't
-        // increment the refcount.
-        self.as_inner().get_object().map(|mut object| {
-            <classes::Object as Bounds>::DynMemory::maybe_inc_ref(&mut object.raw);
-            object
-        })
+        // `get_object()` doesn't inc-ref, and may point to an already-freed object; both handled by `validate_and_inc_ref()`.
+        self.as_inner().get_object()?.validate_and_inc_ref()
     }
 
     /// Returns the ID of this callable's object, see also [`Gd::instance_id`].
@@ -500,7 +495,7 @@ impl Callable {
         self.as_inner().unbind(args as i64)
     }
 
-    #[cfg(since_api = "4.3")]
+    #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
     pub fn get_argument_count(&self) -> usize {
         self.as_inner().get_argument_count() as usize
     }
@@ -516,8 +511,7 @@ impl Callable {
         alleged_count.max(0) as usize
     }
 
-    #[doc(hidden)]
-    pub fn as_inner(&self) -> inner::InnerCallable<'_> {
+    pub(crate) fn as_inner(&self) -> inner::InnerCallable<'_> {
         inner::InnerCallable::from_outer(self)
     }
 }
@@ -636,7 +630,7 @@ mod custom_callable {
         pub(super) name_cached: OnceLock<GString>,
 
         /// `None` if the callable is multi-threaded ([`Callable::from_sync_fn`]).
-        #[cfg(safeguards_balanced)]
+        #[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
         pub(super) thread_id: Option<std::thread::ThreadId>,
 
         /// `None` if callable is not linked with any object.
@@ -717,15 +711,17 @@ mod custom_callable {
         };
         let ctx = meta::CallContext::custom_callable(name.as_ref());
 
-        let err = unsafe { &mut *r_error };
-        crate::private::handle_fallible_varcall(&ctx, err, || {
+        let code = || {
             // Re-borrow inside closure so C doesn't have to be UnwindSafe.
             let c: &mut C = unsafe { CallableUserdata::inner_from_raw(callable_userdata) };
             let result = c.invoke(arg_refs);
 
             unsafe { meta::varcall_return_checked(Ok(result), r_return, r_error, &ctx)? };
             Ok(())
-        });
+        };
+
+        // SAFETY: `r_error` points to a live call error, as guaranteed by the caller.
+        unsafe { crate::private::handle_fallible_varcall(&ctx, r_error, code) };
     }
 
     pub unsafe extern "C" fn rust_callable_call_fn<F, R>(
@@ -747,8 +743,7 @@ mod custom_callable {
         let w: &FnWrapper<F> = unsafe { CallableUserdata::inner_from_raw(callable_userdata) };
         let ctx = meta::CallContext::custom_callable(&w.meta.name);
 
-        let err = unsafe { &mut *r_error };
-        crate::private::handle_fallible_varcall(&ctx, err, || {
+        let code = || {
             // Re-borrow inside closure so FnMut doesn't have to be UnwindSafe.
             let w: &mut FnWrapper<F> =
                 unsafe { CallableUserdata::inner_from_raw(callable_userdata) };
@@ -756,7 +751,7 @@ mod custom_callable {
             // NOTE: this panic is currently not propagated to the caller, but results in an error message and Nil return.
             // See comments in itest callable_call() for details.
             sys::balanced_assert!(
-                w.meta.thread_id.is_none() || w.meta.thread_id == Some(std::thread::current().id()),
+                w.meta.thread_id.is_none() || w.meta.thread_id == Some(sys::current_thread_id()),
                 "Callable '{}' created with from_fn() must be called from the same thread it was created in.\n\
                 If you need to call it from any thread, use from_sync_fn() instead (requires `experimental-threads` feature).",
                 w.meta.name
@@ -765,7 +760,10 @@ mod custom_callable {
             let result = (w.rust_function)(arg_refs).to_variant();
             unsafe { meta::varcall_return_checked(Ok(result), r_return, r_error, &ctx)? };
             Ok(())
-        });
+        };
+
+        // SAFETY: `r_error` points to a live call error, as guaranteed by the caller.
+        unsafe { crate::private::handle_fallible_varcall(&ctx, r_error, code) };
     }
 
     /// `T` here is entire object stored in [`CallableUserdata`], not just the actual [`RustCallable`] or closure instance.

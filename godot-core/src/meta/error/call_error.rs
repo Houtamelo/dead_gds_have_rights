@@ -11,8 +11,8 @@ use std::fmt;
 use godot_ffi::join_debug;
 
 use crate::builtin::{Variant, VariantType};
+use crate::meta::CallContext;
 use crate::meta::error::{ConvertError, ErasedConvertError};
-use crate::meta::{CallContext, ToGodot};
 use crate::private::PanicPayload;
 use crate::sys;
 
@@ -140,11 +140,10 @@ impl CallError {
     }
 
     /// Checks the Godot side of a varcall (low-level `sys::GDExtensionCallError`).
-    #[allow(clippy::result_large_err)]
-    pub fn check_out_varcall<T: ToGodot>(
+    pub fn check_out_varcall(
         call_ctx: &CallContext,
         err: sys::GDExtensionCallError,
-        explicit_args: &[T],
+        explicit_args: &[Variant],
         varargs: &[Variant],
     ) -> Result<(), Self> {
         // Always drain stale thread-local errors (even on success), so that entries left over from previous `#[func]` failures
@@ -155,11 +154,11 @@ impl CallError {
             return Ok(());
         }
 
-        let explicit_args_str = join_args(explicit_args.iter().map(|arg| arg.to_variant()));
+        let explicit_args_str = join_args(explicit_args);
         let vararg_str = if varargs.is_empty() {
             String::new()
         } else {
-            format!(", [va] {}", join_args(varargs.iter().cloned()))
+            format!(", [va] {}", join_args(varargs))
         };
         let call_expr = format!("{call_ctx}({explicit_args_str}{vararg_str})");
 
@@ -173,7 +172,7 @@ impl CallError {
         }
 
         let mut arg_types = Vec::with_capacity(explicit_args.len() + varargs.len());
-        arg_types.extend(explicit_args.iter().map(|arg| arg.to_variant().get_type()));
+        arg_types.extend(explicit_args.iter().map(Variant::get_type));
         arg_types.extend(varargs.iter().map(Variant::get_type));
 
         Err(Self::failed_varcall_inner(
@@ -279,8 +278,12 @@ impl CallError {
                 Self::new(call_ctx, "method not found", None)
             }
             sys::GDEXTENSION_CALL_ERROR_INVALID_ARGUMENT => {
-                // Index calculation relies on patterns like call("...", varargs), might not always work...
-                let from = arg_types[vararg_offset + argument as usize];
+                // Index calculation relies on patterns like call("...", varargs) and might not always work; fall back to NIL
+                // rather than panicking inside error reporting.
+                let from = arg_types
+                    .get(vararg_offset + argument as usize)
+                    .copied()
+                    .unwrap_or(VariantType::NIL);
                 let to = VariantType::from_sys(expected as sys::GDExtensionVariantType);
                 let i = argument + 1;
 
@@ -455,8 +458,8 @@ where
     Some(t)
 }
 
-fn join_args(args: impl Iterator<Item = Variant>) -> String {
-    join_debug(args)
+fn join_args(args: &[Variant]) -> String {
+    join_debug(args.iter())
 }
 
 fn plural(count: usize) -> &'static str {

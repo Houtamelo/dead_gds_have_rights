@@ -16,8 +16,8 @@ use crate::builtin::Variant;
 use crate::meta::error::{CallError, CallResult, ConvertError, ErrorToGodot};
 use crate::meta::param_tuple::TupleFromGodot;
 use crate::meta::{
-    EngineFromGodot, EngineToGodot, FromGodot, GodotConvert, GodotType, InParamTuple,
-    MethodParamOrReturnInfo, OutParamTuple, ParamTuple, ToGodot,
+    EngineFromGodot, EngineToGodot, FromGodot, GodotType, InParamTuple, MethodParamOrReturnInfo,
+    OutParamTuple, ParamTuple, ToGodot,
 };
 use crate::obj::{GodotClass, ValidatedObject};
 
@@ -60,20 +60,20 @@ pub struct Signature<Params, Ret> {
     _r: PhantomData<Ret>,
 }
 
-impl<Params: ParamTuple, Ret: GodotConvert> Signature<Params, Ret> {
-    pub fn param_names(param_names: &[&str]) -> Vec<MethodParamOrReturnInfo> {
-        assert_eq!(
-            param_names.len(),
-            Params::LEN,
-            "`param_names` should contain one name for each parameter"
-        );
+/// Builds parameter info for `Params`.
+///
+/// Free function rather than a `Signature` method, which would also be generic over `Ret` and thus instantiate the iterator chain once per
+/// `(Params, Ret)` pair.
+pub(crate) fn sig_params<Params: ParamTuple>(param_names: &[&str]) -> Vec<MethodParamOrReturnInfo> {
+    sys::strict_assert_eq!(param_names.len(), Params::LEN);
 
-        param_names
-            .iter()
-            .enumerate()
-            .map(|(index, param_name)| Params::param_info(index, param_name).unwrap())
-            .collect()
+    // Loop instead of iterator chain, to avoid separately instantiating Map, Iterator::fold and Vec::extend_trusted per Params.
+    // Enumerate seems free (no notable impact measured).
+    let mut params = Vec::with_capacity(param_names.len());
+    for (index, param_name) in param_names.iter().enumerate() {
+        params.push(Params::param_info(index, param_name).unwrap());
     }
+    params
 }
 
 /// In-calls (varcall):
@@ -105,7 +105,7 @@ where
         let arg_count = arg_count as usize;
         CallError::check_arg_count(call_ctx, arg_count, default_values.len(), Params::LEN)?;
 
-        #[cfg(feature = "trace")]
+        #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
         trace::push(true, false, call_ctx);
 
         // SAFETY: TODO.
@@ -134,7 +134,7 @@ where
     ) -> CallResult<()> {
         // $crate::out!("in_ptrcall: {call_ctx}");
 
-        #[cfg(feature = "trace")]
+        #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
         trace::push(true, true, call_ctx);
 
         // SAFETY: TODO.
@@ -171,31 +171,17 @@ impl<Params: OutParamTuple, Ret: EngineFromGodot> Signature<Params, Ret> {
         let call_ctx = CallContext::outbound(class_name, method_name);
         //$crate::out!("out_class_varcall: {call_ctx}");
 
-        let class_fn = sys::interface_fn!(object_method_bind_call);
+        let target = OutVarcall::ClassMethod {
+            method_bind,
+            object_ptr: ValidatedObject::object_ptr(validated_obj.as_ref()),
+        };
 
         // Silence inbound `#[func]` failure prints during this out-call; caller observes the error via the returned `CallError`.
         let _guard = crate::private::OutCallGuard::new();
 
-        let variant = args.with_variants(|explicit_args| {
-            let mut variant_ptrs = Vec::with_capacity(explicit_args.len() + varargs.len());
-            variant_ptrs.extend(explicit_args.iter().map(Variant::var_sys));
-            variant_ptrs.extend(varargs.iter().map(Variant::var_sys));
-
-            unsafe {
-                Variant::new_with_var_uninit_result(|return_ptr| {
-                    let mut err = sys::default_call_error();
-                    class_fn(
-                        method_bind.0,
-                        ValidatedObject::object_ptr(validated_obj.as_ref()),
-                        variant_ptrs.as_ptr(),
-                        variant_ptrs.len() as i64,
-                        return_ptr,
-                        &raw mut err,
-                    );
-
-                    CallError::check_out_varcall(&call_ctx, err, explicit_args, varargs)
-                })
-            }
+        // SAFETY: caller guarantees that `method_bind` matches the object and expects these arguments.
+        let variant = args.with_variants(|explicit_args| unsafe {
+            out_varcall(&call_ctx, target, explicit_args, varargs)
         });
 
         variant.and_then(|v| {
@@ -209,7 +195,7 @@ impl<Params: OutParamTuple, Ret: EngineFromGodot> Signature<Params, Ret> {
     /// # Safety
     /// - `object_ptr` must be a live instance of a class with a method named `method_sname_ptr`
     /// - The method must expect args `args`, and return a value of type `Ret`
-    #[cfg(since_api = "4.3")]
+    #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
     #[inline]
     pub unsafe fn out_script_virtual_call(
         // Separate parameters to reduce tokens in macro-generated API.
@@ -227,27 +213,46 @@ impl<Params: OutParamTuple, Ret: EngineFromGodot> Signature<Params, Ret> {
         let call_ctx = CallContext::outbound(class_name, method_name);
         //$crate::out!("out_script_virtual_call: {call_ctx}");
 
-        let object_call_script_method = sys::interface_fn!(object_call_script_method);
-
-        let variant = args.with_variant_pointers(|sys_args| {
-            // SAFETY: TODO.
-            unsafe {
-                Variant::new_with_var_uninit(|return_ptr| {
-                    let mut err = sys::default_call_error();
-                    object_call_script_method(
-                        object_ptr,
-                        method_sname_ptr,
-                        sys_args.as_ptr(),
-                        sys_args.len() as i64,
-                        return_ptr,
-                        &raw mut err,
-                    );
-                })
-            }
-        });
+        // SAFETY: caller guarantees `object_ptr` is a live object with virtual method `method_sname_ptr`.
+        let variant =
+            unsafe { out_script_virtual_call_inner(&call_ctx, method_sname_ptr, object_ptr, args) };
 
         let result = <Ret as FromGodot>::try_from_variant(&variant);
         result.unwrap_or_else(|err| return_error_dyn(&call_ctx, std::any::type_name::<Ret>(), err))
+    }
+
+    /// Make a script-virtual call that may resolve asynchronously (GDScript `await`).
+    ///
+    /// Behaves like [`out_script_virtual_call`](Self::out_script_virtual_call), but if the GDScript override uses `await`, the engine returns a
+    /// coroutine handle instead of the final value. This function then awaits its completion and converts the eventual result to `Ret`.
+    ///
+    /// The synchronous engine call (which starts the coroutine) happens immediately; the returned future only keeps the coroutine handle alive,
+    /// so it does not borrow the calling object across `.await`.
+    ///
+    /// # Safety
+    /// Same as [`out_script_virtual_call`](Self::out_script_virtual_call).
+    #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
+    pub unsafe fn out_script_virtual_call_async(
+        // Separate parameters to reduce tokens in macro-generated API.
+        class_name: &'static str,
+        method_name: &'static str,
+        method_sname_ptr: sys::GDExtensionConstStringNamePtr,
+        object_ptr: sys::GDExtensionObjectPtr,
+        args: Params,
+    ) -> impl std::future::Future<Output = Ret>
+    where
+        Ret: FromGodot,
+    {
+        // Assumes that caller has previously checked existence of a virtual method.
+
+        let call_ctx = CallContext::outbound(class_name, method_name);
+
+        // The engine call (which may start a GDScript coroutine) runs eagerly here; only the coroutine handling is deferred to the future.
+        // SAFETY: caller guarantees `object_ptr` is a live object with virtual method `method_sname_ptr`.
+        let variant =
+            unsafe { out_script_virtual_call_inner(&call_ctx, method_sname_ptr, object_ptr, args) };
+
+        resolve_gdscript_coroutine::<Ret>(call_ctx, variant)
     }
 
     /// Make a ptrcall to the Godot engine for a utility function that has varargs.
@@ -561,10 +566,156 @@ unsafe fn ptrcall_return<R: EngineToGodot>(
     Ok(())
 }
 
+/// Call target for [`out_varcall`].
+enum OutVarcall {
+    /// `object_ptr` is null for static methods.
+    ClassMethod {
+        method_bind: sys::ClassMethodBind,
+        object_ptr: sys::GDExtensionObjectPtr,
+    },
+    /// Script-virtual override.
+    #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
+    ScriptMethod {
+        object_ptr: sys::GDExtensionObjectPtr,
+        method_sname_ptr: sys::GDExtensionConstStringNamePtr,
+    },
+}
+
+impl OutVarcall {
+    /// Dispatches to the engine, writing the result to `return_ptr` and the status to `err`.
+    ///
+    /// # Safety
+    /// The pointers in `self` must be valid, `args` must match the called method's parameters, and `return_ptr` must be uninitialized
+    /// `Variant` storage.
+    #[inline]
+    unsafe fn invoke(
+        self,
+        args: &[sys::GDExtensionConstVariantPtr],
+        return_ptr: sys::GDExtensionUninitializedVariantPtr,
+        err: &mut sys::GDExtensionCallError,
+    ) {
+        let arg_ptr = args.as_ptr();
+        let arg_count = args.len() as i64;
+
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            match self {
+                Self::ClassMethod {
+                    method_bind,
+                    object_ptr,
+                } => sys::interface_fn!(object_method_bind_call)(
+                    method_bind.0,
+                    object_ptr,
+                    arg_ptr,
+                    arg_count,
+                    return_ptr,
+                    err,
+                ),
+
+                #[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
+                Self::ScriptMethod {
+                    object_ptr,
+                    method_sname_ptr,
+                } => sys::interface_fn!(object_call_script_method)(
+                    object_ptr,
+                    method_sname_ptr,
+                    arg_ptr,
+                    arg_count,
+                    return_ptr,
+                    err,
+                ),
+            }
+        }
+    }
+}
+
+/// Performs an outbound varcall. Free of `Params`/`Ret`, thus compiled once instead of once per generic instantiation.
+///
+/// # Safety
+/// The pointers in `target` must be valid, and the arguments must match the called method's parameters.
+unsafe fn out_varcall(
+    call_ctx: &CallContext,
+    target: OutVarcall,
+    explicit_args: &[Variant],
+    varargs: &[Variant],
+) -> CallResult<Variant> {
+    // Currently needs allocation in each call. A SmallVec-style stack buffer had almost no effect: malloc/free = few ns, vs. ~540ns engine call.
+    // Might however be worth revisiting in case of allocator pressure under contention (single-threaded #[bench] doesn't show).
+    let mut variant_ptrs = Vec::with_capacity(explicit_args.len() + varargs.len());
+    variant_ptrs.extend(explicit_args.iter().map(Variant::var_sys));
+    variant_ptrs.extend(varargs.iter().map(Variant::var_sys));
+
+    let call = |return_ptr| {
+        let mut err = sys::default_call_error();
+
+        // SAFETY: guaranteed by this function's caller.
+        unsafe { target.invoke(&variant_ptrs, return_ptr, &mut err) };
+
+        CallError::check_out_varcall(call_ctx, err, explicit_args, varargs)
+    };
+
+    // SAFETY: `call` initializes the return pointer whenever it succeeds.
+    unsafe { Variant::new_with_var_uninit_result(call) }
+}
+
 #[cold]
 #[inline(never)]
 fn return_error_dyn(call_ctx: &CallContext, return_ty: &'static str, err: ConvertError) -> ! {
     panic!("in function `{call_ctx}` at return type {return_ty}: {err}");
+}
+
+/// Shared engine call for [`Signature::out_script_virtual_call`] and its async variant: performs the `object_call_script_method` varcall and
+/// surfaces a Godot-side call error as a panic. Returns the raw `Variant` result (a coroutine handle if the GDScript override used `await`).
+///
+/// # Safety
+/// `object_ptr` must be a live object with virtual method `method_sname_ptr`, and `args` must match that method's signature.
+#[cfg(since_api = "4.3")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.3")))]
+unsafe fn out_script_virtual_call_inner<Params: OutParamTuple>(
+    call_ctx: &CallContext,
+    method_sname_ptr: sys::GDExtensionConstStringNamePtr,
+    object_ptr: sys::GDExtensionObjectPtr,
+    args: Params,
+) -> Variant {
+    let target = OutVarcall::ScriptMethod {
+        object_ptr,
+        method_sname_ptr,
+    };
+
+    // SAFETY: `object_ptr`/`method_sname_ptr` and the arguments are valid per the caller's guarantee.
+    let variant =
+        args.with_variants(|call_args| unsafe { out_varcall(call_ctx, target, call_args, &[]) });
+
+    variant.unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// Converts the return value of a script-virtual call, awaiting completion if the GDScript override used `await`.
+///
+/// A GDScript function that uses `await` returns a `GDScriptFunctionState` object whose `completed` signal eventually carries the real return
+/// value. That type is not exposed in the GDExtension API, so it is detected by its class name.
+pub(crate) async fn resolve_gdscript_coroutine<Ret: FromGodot>(
+    call_ctx: CallContext<'static>,
+    variant: Variant,
+) -> Ret {
+    use crate::builtin::Signal;
+    use crate::classes::Object;
+    use crate::obj::Gd;
+
+    // `get_class()` (engine method) is used instead of `Gd::dynamic_class()`: the latter is backed by `object_get_class_name`, which only
+    // reports exposed extension classes and returns "RefCounted" for the hidden `GDScriptFunctionState`. `get_class()` returns the real name.
+    let result = if let Ok(state) = variant.try_to::<Gd<Object>>()
+        && state.get_class() == "GDScriptFunctionState"
+    {
+        let signal = Signal::from_object_signal(&state, "completed");
+        let (result,) = signal.to_future::<(Variant,)>().await;
+        // `state` is kept alive across the await point, so the coroutine isn't dropped before completion.
+        drop(state);
+        result
+    } else {
+        variant
+    };
+
+    <Ret as FromGodot>::try_from_variant(&result)
+        .unwrap_or_else(|err| return_error_dyn(&call_ctx, std::any::type_name::<Ret>(), err))
 }
 
 // Lazy Display, so we don't create tens of thousands of extra string literals.
@@ -615,7 +766,7 @@ impl fmt::Display for CallContext<'_> {
     }
 }
 
-#[cfg(feature = "trace")]
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
 pub mod trace {
     use std::cell::Cell;
 
@@ -631,7 +782,7 @@ pub mod trace {
 
     pub fn pop() -> CallReport {
         let lock = TRACE.take();
-        // let th = std::thread::current().id();
+        // let th = sys::current_thread_id();
         // println!("trace::pop [{th:?}]...");
 
         lock.expect("trace::pop() had no prior call stored.")
@@ -641,7 +792,7 @@ pub mod trace {
         if call_ctx.function_name.contains("notrace") {
             return;
         }
-        // let th = std::thread::current().id();
+        // let th = sys::current_thread_id();
         // println!("trace::push [{th:?}] - inbound: {inbound}, ptrcall: {ptrcall}, ctx: {call_ctx}");
 
         let report = CallReport {

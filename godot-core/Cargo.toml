@@ -1,6 +1,6 @@
 [package]
 name = "godot-core"
-version = "0.5.3"
+version = "0.5.6"
 edition.workspace = true
 rust-version.workspace = true
 license = "MPL-2.0"
@@ -26,7 +26,9 @@ experimental-godot-api = ["godot-codegen/experimental-godot-api"]
 experimental-threads = ["godot-ffi/experimental-threads", "godot-codegen/experimental-threads"]
 experimental-wasm-nothreads = ["godot-ffi/experimental-wasm-nothreads"]
 debug-log = ["godot-ffi/debug-log"]
-trace = []
+itest = []
+# Disables Variant's RustMarshal optimization, falling back to FFI. Intended for A/B tests + benchmarks.
+variant-ffi-marshal = []
 
 api-custom = ["godot-ffi/api-custom", "godot-codegen/api-custom"]
 api-custom-json = ["godot-codegen/api-custom-json"]
@@ -37,6 +39,7 @@ api-4-3 = ["godot-ffi/api-4-3"]
 api-4-4 = ["godot-ffi/api-4-4"]
 api-4-5 = ["godot-ffi/api-4-5"]
 api-4-6 = ["godot-ffi/api-4-6"]
+api-4-7 = ["godot-ffi/api-4-7"]
 # ]]
 
 # Safeguard levels (see godot/lib.rs for detailed documentation).
@@ -44,16 +47,16 @@ safeguards-dev-balanced = ["godot-ffi/safeguards-dev-balanced"]
 safeguards-release-disengaged = ["godot-ffi/safeguards-release-disengaged"]
 
 [dependencies]
-godot-ffi = { path = "../godot-ffi", version = "=0.5.3" }
+godot-ffi = { path = "../godot-ffi", version = "=0.5.6" }
 
 # See https://docs.rs/glam/latest/glam/index.html#feature-gates
 glam = { workspace = true }
 serde = { workspace = true, optional = true }
-godot-cell = { path = "../godot-cell", version = "=0.5.3" }
+godot-cell = { path = "../godot-cell", version = "=0.5.6" }
 
 [build-dependencies]
-godot-bindings = { path = "../godot-bindings", version = "=0.5.3" }
-godot-codegen = { path = "../godot-codegen", version = "=0.5.3" }
+godot-bindings = { path = "../godot-bindings", version = "=0.5.6" }
+godot-codegen = { path = "../godot-codegen", version = "=0.5.6" }
 
 # Reverse dev dependencies so doctests can use `godot::` prefix.
 [dev-dependencies]

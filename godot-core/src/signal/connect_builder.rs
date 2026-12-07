@@ -5,7 +5,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-#[cfg(feature = "experimental-threads")]
+#[cfg(feature = "experimental-threads")] #[cfg_attr(published_docs, doc(cfg(feature = "experimental-threads")))]
 use crate::builtin::Callable;
 use crate::builtin::{CowStr, Variant};
 use crate::classes::object::ConnectFlags;
@@ -41,7 +41,7 @@ use crate::signal::{ConnectHandle, TypedSignal, make_callable_name, make_godot_f
 /// | `self`        | [`connect_self_mut`][Self::connect_self_mut]   | [`connect_self_gd`][Self::connect_self_gd]   |
 /// | other object  | [`connect_other_mut`][Self::connect_other_mut] | [`connect_other_gd`][Self::connect_other_gd] |
 ///
-/// Methods taking `&C` can (e.g. using interior mutability) can be indirectly connected through a `*_gd` overload + a `Gd::bind()` call.
+/// Methods taking `&C` (e.g. using interior mutability) can be indirectly connected through a `*_gd` overload + a `Gd::bind()` call.
 /// If this turns out to be a common use case, we could consider `connect_*_ref()` in the future.
 ///
 /// <br>
@@ -166,7 +166,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> ConnectBuilder<'_, '_, C, Ps> {
                 .call((), args);
         });
 
-        let bound = self.parent_sig.receiver_object();
+        let bound = self.parent_sig.emitter_object();
         self.inner_connect_godot_fn::<F>(godot_fn, &bound)
     }
 
@@ -185,7 +185,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> ConnectBuilder<'_, '_, C, Ps> {
         for<'c_rcv> IndirectSignalReceiver<'c_rcv, &'c_rcv mut C, Ps, F>: From<&'c_rcv mut F>,
     {
         // Weak capture via instance ID, to avoid a reference cycle keeping RefCounted objects alive. See TypedSignal::connect_self().
-        let instance_id = self.parent_sig.receiver_object().instance_id();
+        let instance_id = self.parent_sig.emitter_object().instance_id();
 
         let godot_fn = make_godot_fn(move |args| {
             let Ok(mut gd) = Gd::<C>::try_from_instance_id(instance_id) else {
@@ -198,7 +198,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> ConnectBuilder<'_, '_, C, Ps> {
                 .call(&mut *guard, args);
         });
 
-        let bound = self.parent_sig.receiver_object();
+        let bound = self.parent_sig.emitter_object();
         self.inner_connect_godot_fn::<F>(godot_fn, &bound)
     }
 
@@ -216,7 +216,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> ConnectBuilder<'_, '_, C, Ps> {
         for<'c_rcv> IndirectSignalReceiver<'c_rcv, Gd<C>, Ps, F>: From<&'c_rcv mut F>,
     {
         // Weak capture via instance ID, to avoid a reference cycle keeping RefCounted objects alive. See TypedSignal::connect_self().
-        let instance_id = self.parent_sig.receiver_object().instance_id();
+        let instance_id = self.parent_sig.emitter_object().instance_id();
 
         let godot_fn = make_godot_fn(move |args| {
             let Ok(gd) = Gd::<C>::try_from_instance_id(instance_id) else {
@@ -228,7 +228,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> ConnectBuilder<'_, '_, C, Ps> {
                 .call(gd, args);
         });
 
-        let bound = self.parent_sig.receiver_object();
+        let bound = self.parent_sig.emitter_object();
         self.inner_connect_godot_fn::<F>(godot_fn, &bound)
     }
 
@@ -307,7 +307,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> ConnectBuilder<'_, '_, C, Ps> {
     /// Cargo feature.
     ///
     /// If you need [connect flags](ConnectFlags), call [`flags()`](Self::flags) before this.
-    #[cfg(feature = "experimental-threads")]
+    #[cfg(feature = "experimental-threads")] #[cfg_attr(published_docs, doc(cfg(feature = "experimental-threads")))]
     pub fn connect_sync<F>(self, mut function: F)
     where
         // Why both Send+Sync: closure can not only impact another thread (Sync), but it's also possible to share such Callables across threads

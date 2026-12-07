@@ -289,6 +289,16 @@ pub trait EngineBitfield: Copy + 'static {
     /// }
     /// ```
     fn all_constants() -> &'static [EnumConstant<Self>];
+
+    /// Returns the flag(s) from `self` combined with the flag(s) from `add_flags` arg.
+    fn with(self, add_flags: Self) -> Self {
+        Self::from_ord(self.ord() | add_flags.ord())
+    }
+
+    /// Returns the flag(s) from `self`, except for any that were present in the `remove_flags` arg.
+    fn without(self, remove_flags: Self) -> Self {
+        Self::from_ord(self.ord() & !remove_flags.ord())
+    }
 }
 
 /// Trait for enums that can be used as indices in arrays.
@@ -424,6 +434,8 @@ pub trait WithBaseField: GodotClass + Bounds<Declarer = bounds::DeclUser> {
     /// Holding an exclusive guard prevents other code paths from obtaining _any_ reference to `self`, as such it is recommended to drop the
     /// guard as soon as you no longer need it.
     ///
+    /// If you need an entire scope where `&mut self` can be accessed from outside, use [`unbind()`][Self::unbind].
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -522,6 +534,112 @@ pub trait WithBaseField: GodotClass + Bounds<Declarer = bounds::DeclUser> {
         let borrowed_gd = unsafe { BorrowedGd::from_obj_sys(base_ptr) };
 
         BaseMut::new(borrowed_gd, guard)
+    }
+
+    /// Release exclusive `self` borrow during `scope`, for reentrant access to `&mut self`.
+    ///
+    /// Opposite of [`Gd::bind_mut()`][crate::obj::Gd::bind_mut]: trades an exclusive borrow (`&mut self`) for a `Gd` pointer + the option to
+    /// reentrantly access the Rust object (through Godot). As `unbind` takes `&mut self`, the Rust compiler guarantees no other borrow can exist.
+    ///
+    /// ```no_run
+    /// # use godot::prelude::*;
+    /// # use godot::obj::WithBaseField;
+    /// # fn code<T: GodotClass>(_this: &mut Gd<T>) {}
+    /// # trait Example: WithBaseField { fn f(&mut self) {
+    /// // This code:
+    /// self.unbind(|this| code(this));
+    ///
+    /// // is equivalent to:
+    /// {
+    ///     let mut guard = self.base_mut();
+    ///     code(&mut guard); // DerefMut to &mut Gd<Self::Base>.
+    /// } // guard dropped here.
+    /// # }}
+    /// ```
+    ///
+    /// # Example: reentrant signal
+    /// A `Player` owns a `Weapon`. If that weapon is out of ammo, an `out_of_ammo` signal is emitted, which links back to the `Player::reload`
+    /// method. Now if `Player::shoot(&mut self)` causes the weapon to be empty, that callback needs to access `&mut self` again. This wouldn't
+    /// normally work since it's already borrowed, but `unbind()` explicitly allows it.
+    /// ```no_run
+    /// # use godot::prelude::*;
+    /// # #[derive(GodotClass)] #[class(init, base = Node)]
+    /// # struct Weapon { base: Base<Node> }
+    /// # #[godot_api] impl Weapon {
+    /// #     #[signal] fn out_of_ammo();
+    /// #     fn fire(&mut self) { self.signals().out_of_ammo().emit(); }
+    /// # }
+    /// #[derive(GodotClass)]
+    /// #[class(init, base = Node)]
+    /// struct Player {
+    ///     #[init(node = "Weapon")]
+    ///     weapon: OnReady<Gd<Weapon>>,
+    ///     base: Base<Node>,
+    /// }
+    ///
+    /// #[godot_api]
+    /// impl INode for Player {
+    ///     fn ready(&mut self) {
+    ///         self.weapon.signals()
+    ///             .out_of_ammo()
+    ///             .connect_other(&*self, Self::reload);
+    ///     }
+    /// }
+    ///
+    /// #[godot_api]
+    /// impl Player {
+    ///     fn reload(&mut self) { /* ... */ }
+    ///
+    ///     fn shoot(&mut self) {
+    ///         // Copy Gd<Weapon> which isn't tied to `self` (no borrows).
+    ///         let mut weapon = self.weapon.clone();
+    ///
+    ///         // Weapon::fire() can trigger Player::reload(). We already
+    ///         // borrow &mut self here, so without unbind() this panics.
+    ///         self.unbind(|_| weapon.bind_mut().fire());
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Example: dynamic calls through Godot VM
+    /// Hidden turrets pop up when an alarm is raised. `Turret::raise_alarm()` notifies all turrets in the group via `call_group()`, which
+    /// re-enters `on_alarm()` on `self`. Then `set_visible()` synchronously sends the `VISIBILITY_CHANGED` notification, again reentrantly.
+    /// ```no_run
+    /// # use godot::prelude::*;
+    /// # use godot::classes::notify::CanvasItemNotification;
+    /// #[derive(GodotClass)]
+    /// #[class(init, base = Node2D)]
+    /// struct Turret {
+    ///     base: Base<Node2D>,
+    /// }
+    ///
+    /// #[godot_api]
+    /// impl Turret {
+    ///     #[func]
+    ///     fn on_alarm(&mut self) {}
+    ///
+    ///     fn raise_alarm(&mut self) {
+    ///         self.unbind(|base| {
+    ///             base.get_tree().call_group("turrets", "on_alarm", &[]); // calls self.on_alarm().
+    ///             base.set_visible(true); // calls self.on_notification().
+    ///         });
+    ///     }
+    /// }
+    ///
+    /// #[godot_api]
+    /// impl INode2D for Turret {
+    ///     fn on_notification(&mut self, what: CanvasItemNotification) {
+    ///         if what == CanvasItemNotification::VISIBILITY_CHANGED {
+    ///             // Refresh visuals.
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    fn unbind<R, F>(&mut self, scope: F) -> R
+    where
+        F: FnOnce(&mut Gd<Self::Base>) -> R,
+    {
+        scope(&mut self.base_mut())
     }
 
     /// Defers the given closure to run during [idle time](https://docs.godotengine.org/en/stable/classes/class_object.html#class-object-method-call-deferred).
@@ -780,6 +898,14 @@ pub trait Singleton: GodotClass {
 pub trait UserSingleton:
     GodotClass + Bounds<Declarer = bounds::DeclUser, Memory = bounds::MemManual>
 {
+    /// Per-type cache for [`cached_singleton`](crate::classes::cached_singleton), or `None` to opt out.
+    ///
+    /// `#[class(singleton)]` overrides this with a `static`; manual `impl UserSingleton` keeps the default `None`, since its registration
+    /// lifetime is not guaranteed to match the cache invariants. Dispatch lives here because the blanket `Singleton` impl below cannot specialize.
+    #[doc(hidden)]
+    fn __singleton_cache() -> Option<&'static crate::private::SingletonCache> {
+        None
+    }
 }
 
 impl<T> Singleton for T
@@ -787,12 +913,18 @@ where
     T: UserSingleton + Inherits<crate::classes::Object>,
 {
     fn singleton() -> Gd<T> {
-        // Note: Under any safeguards level `singleton_unchecked` will panic if Singleton can't be retrieved.
+        // Note: under all safeguard levels, both paths will panic if the singleton can't be retrieved.
+        // Both functions called below are unsafe: they require the passed class name to name `T`'s class -- guaranteed by ::class_id().
+        let make_class_name = || T::class_id().to_string_name();
 
-        let class_name = <T as GodotClass>::class_id().to_string_name();
-        // SAFETY: The caller must ensure that `class_name` corresponds to the actual class name of type `T`.
-        // This is always true for `#[class(singleton)]`.
-        unsafe { crate::classes::singleton_unchecked(&class_name) }
+        match T::__singleton_cache() {
+            // SAFETY: a cache is only present for `#[class(singleton)]`, whose level-gated registration matches the cache's stable-pointer
+            // invariant; `make_class_name` yields `T`'s class name.
+            Some(cache) => unsafe { crate::classes::cached_singleton::<T>(cache, make_class_name) },
+
+            // SAFETY: `make_class_name` yields `T`'s class name.
+            None => unsafe { crate::classes::singleton_unchecked_type(&make_class_name()) },
+        }
     }
 }
 
@@ -810,6 +942,8 @@ where
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 
 /// Capability traits, providing dedicated functionalities for Godot classes
+///
+/// The `__godot_*` methods are named after the user-facing `I*` virtual; see [`crate::registry`] for the naming rule across all layers.
 pub mod cap {
     use std::any::Any;
 
@@ -884,7 +1018,7 @@ pub mod cap {
     #[doc(hidden)]
     pub trait GodotNotification: GodotClass {
         #[doc(hidden)]
-        fn __godot_notification(&mut self, what: i32);
+        fn __godot_on_notification(&mut self, what: i32);
     }
 
     // TODO Evaluate whether we want this public or not
@@ -900,7 +1034,7 @@ pub mod cap {
         type Recv: IntoVirtualMethodReceiver<Self>;
 
         #[doc(hidden)]
-        fn __godot_get_property(
+        fn __godot_on_get(
             this: VirtualMethodReceiver<Self>,
             property: StringName,
         ) -> Option<Variant>;
@@ -912,7 +1046,7 @@ pub mod cap {
         type Recv: IntoVirtualMethodReceiver<Self>;
 
         #[doc(hidden)]
-        fn __godot_set_property(
+        fn __godot_on_set(
             this: VirtualMethodReceiver<Self>,
             property: StringName,
             value: Variant,
@@ -925,7 +1059,7 @@ pub mod cap {
         type Recv: IntoVirtualMethodReceiver<Self>;
 
         #[doc(hidden)]
-        fn __godot_get_property_list(
+        fn __godot_on_get_property_list(
             this: VirtualMethodReceiver<Self>,
         ) -> Vec<crate::registry::info::PropertyInfo>;
     }
@@ -936,7 +1070,7 @@ pub mod cap {
         type Recv: IntoVirtualMethodReceiver<Self>;
 
         #[doc(hidden)]
-        fn __godot_property_get_revert(
+        fn __godot_on_property_get_revert(
             this: VirtualMethodReceiver<Self>,
             property: StringName,
         ) -> Option<Variant>;
@@ -948,7 +1082,7 @@ pub mod cap {
         type Recv: IntoVirtualMethodReceiver<Self>;
 
         #[doc(hidden)]
-        fn __godot_validate_property(
+        fn __godot_on_validate_property(
             this: VirtualMethodReceiver<Self>,
             property: &mut PropertyInfo,
         );
@@ -971,14 +1105,14 @@ pub mod cap {
 
     /// Auto-implemented for `#[godot_api] impl XyVirtual for MyClass` blocks
     pub trait ImplementsGodotVirtual: GodotClass {
-        // Cannot use #[cfg(since_api = "4.4")] on the `hash` parameter, because the doc-postprocessing generates #[doc(cfg)],
+        // Cannot use #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))] on the `hash` parameter, because the doc-postprocessing generates #[doc(cfg)],
         // which isn't valid in parameter position.
 
-        #[cfg(before_api = "4.4")]
+        #[cfg(before_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.4")))]
         #[doc(hidden)]
         fn __virtual_call(name: &str) -> sys::GDExtensionClassCallVirtual;
 
-        #[cfg(since_api = "4.4")]
+        #[cfg(since_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.4")))]
         #[doc(hidden)]
         fn __virtual_call(name: &str, hash: u32) -> sys::GDExtensionClassCallVirtual;
     }

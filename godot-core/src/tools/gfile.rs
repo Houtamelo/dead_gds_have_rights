@@ -397,10 +397,10 @@ impl GFile {
     /// </div>
     #[doc(alias = "get_real")]
     pub fn read_real(&mut self) -> std::io::Result<real> {
-        #[cfg(feature = "double-precision")]
+        #[cfg(feature = "double-precision")] #[cfg_attr(published_docs, doc(cfg(feature = "double-precision")))]
         let val = self.fa.get_double();
 
-        #[cfg(not(feature = "double-precision"))]
+        #[cfg(not(feature = "double-precision"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "double-precision"))))]
         let val = self.fa.get_float();
 
         self.check_error()?;
@@ -516,10 +516,10 @@ impl GFile {
     pub fn write_real(&mut self, value: real) -> std::io::Result<()> {
         // FileAccess::store_real() does not accept an actual real_t; work around this.
 
-        #[cfg(feature = "double-precision")]
+        #[cfg(feature = "double-precision")] #[cfg_attr(published_docs, doc(cfg(feature = "double-precision")))]
         self.fa.store_double(value);
 
-        #[cfg(not(feature = "double-precision"))]
+        #[cfg(not(feature = "double-precision"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "double-precision"))))]
         self.fa.store_float(value);
 
         self.clear_file_length();
@@ -770,7 +770,12 @@ impl Seek for GFile {
                 Ok(position)
             }
             SeekFrom::End(offset) => {
-                if (self.check_file_length() as i64) < offset {
+                // The resulting position is `length + offset`; offset is typically negative. Positive offsets (seeking past the end)
+                // are valid, so only reject targets that would fall before the file beginning.
+                if (self.check_file_length() as i64)
+                    .checked_add(offset)
+                    .is_none_or(|pos| pos < 0)
+                {
                     return Err(std::io::Error::new(
                         ErrorKind::InvalidInput,
                         "Position can't be set before the file beginning",
@@ -781,13 +786,15 @@ impl Seek for GFile {
                 Ok(self.fa.get_position())
             }
             SeekFrom::Current(offset) => {
-                let new_pos = self.fa.get_position() as i64 + offset;
-                if new_pos < 0 {
+                let Some(new_pos) = (self.fa.get_position() as i64)
+                    .checked_add(offset)
+                    .filter(|pos| *pos >= 0)
+                else {
                     return Err(std::io::Error::new(
                         ErrorKind::InvalidInput,
                         "Position can't be set before the file beginning",
                     ));
-                }
+                };
                 let new_pos = new_pos as u64;
                 self.fa.seek(new_pos);
                 self.check_error()?;
@@ -800,7 +807,14 @@ impl Seek for GFile {
 impl BufRead for GFile {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         // We need to determine number of remaining bytes - otherwise the `FileAccess::get_buffer return in an error`.
-        let remaining_bytes = self.check_file_length() - self.fa.get_position();
+        let file_length = self.check_file_length();
+        let position = self.fa.get_position();
+        if position >= file_length {
+            self.last_buffer_size = 0;
+            return Ok(&[]);
+        }
+
+        let remaining_bytes = file_length - position;
         let buffer_read_size = cmp::min(remaining_bytes as usize, Self::BUFFER_SIZE);
 
         // We need to keep the amount of last read side to be able to adjust cursor position in `consume`.

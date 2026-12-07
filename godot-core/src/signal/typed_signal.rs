@@ -134,7 +134,7 @@ pub struct TypedSignal<'c, C: WithSignals, Ps> {
 
 impl<'c, C: WithSignals, Ps: meta::ParamTuple> TypedSignal<'c, C, Ps> {
     #[doc(hidden)]
-    pub fn extract(
+    pub fn __extract(
         obj: &mut Option<C::__SignalObj<'c>>,
         signal_name: &'static str,
     ) -> TypedSignal<'c, C, Ps> {
@@ -158,7 +158,7 @@ impl<'c, C: WithSignals, Ps: meta::ParamTuple> TypedSignal<'c, C, Ps> {
         }
     }
 
-    pub(crate) fn receiver_object(&self) -> Gd<C> {
+    pub(crate) fn emitter_object(&self) -> Gd<C> {
         let object = self.object.to_owned_object();
 
         // Potential optimization: downcast could use a new private Gd::unchecked_cast().
@@ -193,7 +193,7 @@ impl<'c, C: WithSignals, Ps: meta::ParamTuple> TypedSignal<'c, C, Ps> {
     ///
     /// This can be passed to GDScript, for instance if you want your function to be awaitable by GDScript code.
     pub fn to_untyped(&self) -> crate::builtin::Signal {
-        crate::builtin::Signal::from_object_signal(&self.receiver_object(), &*self.name)
+        crate::builtin::Signal::from_object_signal(&self.emitter_object(), &*self.name)
     }
 
     /// Directly connect a Rust callable `godot_fn`, with a name based on `F` bound to given object.
@@ -260,7 +260,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
                 .call((), args);
         });
 
-        self.inner_connect_godot_fn::<F>(None, godot_fn, &self.receiver_object())
+        self.inner_connect_godot_fn::<F>(None, godot_fn, &self.emitter_object())
     }
 
     /// Connect a method (member function) with `&mut self` as the first parameter.
@@ -278,13 +278,13 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
     {
         // Weak capture (instance ID, not strong Gd) to avoid a reference cycle: object -> connection -> callable -> closure -> Gd -> object.
         // Look up the object on each emission, matching Godot method-callable semantics.
-        let instance_id = self.receiver_object().instance_id();
+        let instance_id = self.emitter_object().instance_id();
         let godot_fn = make_godot_fn(move |args| {
             // Lookup is infallible during normal and deferred emission (object alive by construction; dead deferred callables are skipped by
             // Godot before reaching here). Only fails for a stale Callable clone invoked manually after the object died -> no-op, like Godot.
             //
             // Edge case: emission during object destruction (e.g. PREDELETE) -- ObjectDB lookup succeeds, but re-creating a Gd for a RefCounted
-            // at refcount 0 panics in maybe_init_ref(). Pre-existing limitation shared with Gd::from_instance_id().
+            // at refcount 0 panics in RawGd::refc_init(). Pre-existing limitation shared with Gd::from_instance_id().
             let Ok(mut gd) = Gd::<C>::try_from_instance_id(instance_id) else {
                 return;
             };
@@ -296,7 +296,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
                 .call(target_mut, args);
         });
 
-        self.inner_connect_godot_fn::<F>(None, godot_fn, &self.receiver_object())
+        self.inner_connect_godot_fn::<F>(None, godot_fn, &self.emitter_object())
     }
 
     /// Connect a method (member function) with any `&mut OtherC` as the first parameter, where
@@ -351,7 +351,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
     ///
     /// - To connect to a method on the object that owns this signal, use [`connect_self()`][Self::connect_self].
     /// - If you need [`connect flags`](ConnectFlags) (other than [`DEFERRED`](ConnectFlags::DEFERRED))
-    ///   or cross-thread signals, use [`connect_builder()`][Self::connect_builder].
+    ///   or cross-thread signals, use [`builder()`][Self::builder].
     pub fn connect_deferred<F>(&self, mut function: F) -> ConnectHandle
     where
         for<'c_rcv> F: SignalReceiver<(), Ps> + 'static,
@@ -366,7 +366,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
         self.inner_connect_godot_fn::<F>(
             Some(ConnectFlags::DEFERRED),
             godot_fn,
-            &self.receiver_object(),
+            &self.emitter_object(),
         )
     }
 
@@ -374,15 +374,19 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
     ///
     /// - To connect to methods on other objects, use [`connect_other()`][Self::connect_other].
     /// - If you need [`connect flags`](ConnectFlags) (other than [`DEFERRED`](ConnectFlags::DEFERRED))
-    ///   or cross-thread signals, use [`connect_builder()`][Self::connect_builder].
+    ///   or cross-thread signals, use [`builder()`][Self::builder].
     pub fn connect_self_deferred<F, Declarer>(&self, mut function: F) -> ConnectHandle
     where
         for<'c_rcv> F: SignalReceiver<&'c_rcv mut C, Ps> + 'static,
         for<'c_rcv> IndirectSignalReceiver<'c_rcv, &'c_rcv mut C, Ps, F>: From<&'c_rcv mut F>,
         C: UniformObjectDeref<Declarer>,
     {
-        let mut gd = self.receiver_object();
+        // Match connect_self(): a deferred self-connection must not keep a RefCounted emitter alive.
+        let instance_id = self.emitter_object().instance_id();
         let godot_fn = make_godot_fn(move |args| {
+            let Ok(mut gd) = Gd::<C>::try_from_instance_id(instance_id) else {
+                return;
+            };
             let mut target = C::object_as_mut(&mut gd);
             let target_mut = target.deref_mut();
             IndirectSignalReceiver::from(&mut function)
@@ -393,7 +397,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
         self.inner_connect_godot_fn::<F>(
             Some(ConnectFlags::DEFERRED),
             godot_fn,
-            &self.receiver_object(),
+            &self.emitter_object(),
         )
     }
 
@@ -409,7 +413,7 @@ impl<C: WithSignals, Ps: InParamTuple + 'static> TypedSignal<'_, C, Ps> {
     ///
     /// - To connect to methods on the object that owns this signal, use [`connect_self()`][Self::connect_self].
     /// - If you need [`connect flags`](ConnectFlags) (other than [`DEFERRED`](ConnectFlags::DEFERRED))
-    ///   or cross-thread signals, use [`connect_builder()`][Self::connect_builder].
+    ///   or cross-thread signals, use [`builder()`][Self::builder].
     pub fn connect_other_deferred<F, OtherC, Declarer>(
         &self,
         object: &impl ObjectToOwned<OtherC>,

@@ -97,12 +97,22 @@ fn collect_async_rust_tests(
     (tests, all_files, is_focused_run)
 }
 
+/// Whether a benchmark is an anchor, i.e. measures plain Rust code; see `benchmarks/anchor_bench.rs`.
+pub fn is_anchor(bench_name: &str) -> bool {
+    bench_name.starts_with("anchor_")
+}
+
 /// Finds all `#[bench]` benchmarks.
-fn collect_rust_benchmarks() -> (Vec<RustBenchmark>, usize) {
+fn collect_rust_benchmarks(filters: &[String]) -> (Vec<RustBenchmark>, usize) {
     let mut all_files = HashSet::new();
     let mut benchmarks: Vec<RustBenchmark> = vec![];
 
     sys::shard_foreach!(__GODOT_BENCH; |bench: &RustBenchmark| {
+        // Anchors always run, so that a filtered run still has a noise floor to interpret its numbers against.
+        if !is_anchor(bench.name) && !passes_filter(filters, bench.name) {
+            return;
+        }
+
         benchmarks.push(*bench);
         all_files.insert(bench.file);
     });
@@ -364,6 +374,12 @@ pub fn create_gdscript(code: &str) -> Gd<GDScript> {
     script.set_source_code(code);
     script.reload(); // Necessary so compile is triggered.
     script
+}
+
+/// Asserts that `value`'s `Debug` output is `<ty> { <fields> }`, the format used by objects and variants.
+#[track_caller]
+pub fn assert_debug_eq(value: impl std::fmt::Debug, ty: &str, fields: &str) {
+    assert_eq!(format!("{value:?}"), format!("{ty} {{ {fields} }}"));
 }
 
 /// Workaround for tests of the form `assert!(a == a)`.

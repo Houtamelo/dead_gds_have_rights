@@ -11,9 +11,11 @@ use std::fmt;
 use godot_ffi as sys;
 use sys::{ExtVariantType, GodotFfi, ffi_methods};
 
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
+use crate::builtin::inner;
 use crate::builtin::math::{FloatExt, GlamConv, GlamType};
 use crate::builtin::vectors::Vector2Axis;
-use crate::builtin::{RAffine2, RVec2, Vector2i, inner, real};
+use crate::builtin::{RAffine2, RVec2, Vector2i, real};
 
 /// Vector used for 2D math using floating point coordinates.
 ///
@@ -44,7 +46,7 @@ use crate::builtin::{RAffine2, RVec2, Vector2i, inner, real};
 /// | 3D        | [`Vector3`][crate::builtin::Vector3] | [`Vector3i`][crate::builtin::Vector3i] |
 /// | 4D        | [`Vector4`][crate::builtin::Vector4] | [`Vector4i`][crate::builtin::Vector4i] |
 ///
-/// <br>You can convert to `Vector2i` using [`cast_int()`][Self::cast_int].
+/// <br>You can convert to `Vector2i` using [`to_vector2i()`][Self::to_vector2i].
 ///
 /// # Godot docs
 ///
@@ -158,6 +160,7 @@ impl Vector2 {
         self.rotated(angle * weight) * (result_length / start_length)
     }
 
+    #[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
     #[doc(hidden)]
     #[inline]
     pub fn as_inner(&self) -> inner::InnerVector2<'_> {
@@ -165,7 +168,7 @@ impl Vector2 {
     }
 }
 
-impl_float_vector_fns!(Vector2, Vector2i, (x, y));
+impl_float_vector_fns!(Vector2, Vector2i, to_vector2i, (x, y));
 impl_vector2x_fns!(Vector2, Vector3, real);
 impl_vector2_vector3_fns!(Vector2, (x, y));
 
@@ -204,7 +207,7 @@ impl GlamType for RVec2 {
     }
 }
 
-#[cfg(test)]
+#[cfg(test)] #[cfg_attr(published_docs, doc(cfg(test)))]
 mod test {
     use super::*;
     use crate::assert_eq_approx;
@@ -226,7 +229,7 @@ mod test {
         assert_eq!(vector.sign(), Vector2::new(1., 0.));
     }
 
-    #[cfg(feature = "serde")]
+    #[cfg(feature = "serde")] #[cfg_attr(published_docs, doc(cfg(feature = "serde")))]
     #[test]
     fn serde_roundtrip() {
         let vector = Vector2::default();

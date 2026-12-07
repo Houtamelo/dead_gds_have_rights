@@ -11,7 +11,7 @@ use godot_ffi as sys;
 use sys::{ExtVariantType, GodotFfi, PtrcallType, interface_fn};
 
 use crate::builtin::{Variant, VariantType};
-#[cfg(safeguards_balanced)]
+#[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
 use crate::meta::CallContext;
 use crate::meta::error::{ConvertError, FromVariantError};
 use crate::meta::shape::GodotShape;
@@ -86,10 +86,10 @@ impl<T: GodotClass> RawGd<T> {
 
     /// Returns `self` but with initialized ref-count.
     fn with_inc_refcount(mut self) -> Self {
-        // Note: use init_ref and not inc_ref, since this might be the first reference increment.
+        // Note: use refc_init() and not refc_inc(), since this might be the first reference increment.
         // Godot expects RefCounted::init_ref to be called instead of RefCounted::reference in that case.
         // init_ref also doesn't hurt (except 1 possibly unnecessary check).
-        T::DynMemory::maybe_init_ref(&mut self);
+        self.refc_init();
         self
     }
 
@@ -127,9 +127,9 @@ impl<T: GodotClass> RawGd<T> {
     /// Checks whether `self` inherits from (or is) class `U`.
     pub(super) fn is_dynamic_class(&self, class: ClassId) -> bool {
         // is_class() parameter changed from GString to StringName in Godot 4.7.
-        #[cfg(since_api = "4.7")]
+        #[cfg(since_api = "4.7")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.7")))]
         let class_name = class.to_string_name();
-        #[cfg(before_api = "4.7")]
+        #[cfg(before_api = "4.7")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.7")))]
         let class_name = class.to_gstring();
 
         self.as_object_ref().is_class(&class_name)
@@ -179,86 +179,98 @@ impl<T: GodotClass> RawGd<T> {
         }
     }
 
-    /// Executes a function, assuming that `self` inherits `RefCounted`.
+    /// Returns the reference count, if the dynamic object inherits `RefCounted`; and `None` otherwise.
     ///
-    /// This function is unreliable when invoked _during_ destruction (e.g. C++ `~RefCounted()` destructor). This can occur when debug-logging
-    /// instances during cleanups. `Object::object_cast_to()` is a virtual function, but virtual dispatch during destructor doesn't work in C++.
-    ///
-    /// # Panics
-    /// If `self` does not inherit `RefCounted` or is null.
-    pub fn with_ref_counted<R>(&self, apply: impl FnOnce(&mut classes::RefCounted) -> R) -> R {
-        // Note: this previously called Declarer::scoped_mut() - however, no need to go through bind() for changes in base RefCounted.
-        // Any accesses to user objects (e.g. destruction if refc=0) would bind anyway.
-
-        match self.try_with_ref_counted(apply) {
-            Ok(result) => result,
-            Err(()) if self.is_null() => {
-                panic!(
-                    "RawGd::with_ref_counted(): expected to inherit RefCounted, encountered null pointer"
-                );
-            }
-            Err(()) => {
-                // SAFETY: this branch implies non-null.
-                let gd_ref = unsafe { self.as_non_null() };
-                let class = gd_ref.dynamic_class_string();
-
-                panic!(
-                    "Operation not permitted for object of class {class}:\n\
-                    class is either not RefCounted, or currently in construction/destruction phase"
-                );
-            }
-        }
-    }
-
-    /// Fallible version of [`with_ref_counted()`](Self::with_ref_counted), for situations during init/drop when downcast no longer works.
-    ///
-    /// Returns `Err(())` if `self` is null or does not inherit `RefCounted`.
-    #[expect(clippy::result_unit_err)]
-    pub fn try_with_ref_counted<R>(
-        &self,
-        apply: impl FnOnce(&mut classes::RefCounted) -> R,
-    ) -> Result<R, ()> {
-        // `InstanceId` carries a bit indicating ref-countedness — no FFI roundtrip needed.
-        let is_ref_counted = self
-            .cached_rtti
-            .as_ref()
-            .is_some_and(|rtti| rtti.instance_id().is_ref_counted());
-
-        if !is_ref_counted {
-            return Err(());
+    /// Infallible (no problematic virtual dispatch during C++ construction/destruction). Debug-printing an object being destroyed still works.
+    pub(crate) fn maybe_refcount(&self) -> Option<usize> {
+        let instance_id = self.instance_id_unchecked()?;
+        if !instance_id.is_ref_counted() || self.obj.is_null() {
+            return None;
         }
 
-        // Liveness check before invoking the user function; also validates type in Debug mode.
-        self.check_rtti("try_with_ref_counted");
+        // SAFETY: object is non-null and dynamically ref-counted, as checked above.
+        let ref_count = unsafe { self.as_ref_counted().get_reference_count() };
 
-        // SAFETY: instance ID confirms RefCounted base.
-        Ok(unsafe { self.with_ref_counted_unchecked(apply) })
+        Some(ref_count as usize)
     }
 
-    /// Executes a function directly on this object, assuming it is `RefCounted`.
+    /// Reinterprets this object as `RefCounted`, for the ref-count operations in this file.
     ///
-    /// Unlike [`try_with_ref_counted`](Self::try_with_ref_counted), this does **not** check the type at runtime.
+    /// Unlike [`as_upcast_ref()`][Self::as_upcast_ref], this runs no liveness or type check, and a method invoked on the result need
+    /// not run one either (see `special_cases::is_class_method_unvalidated()` in godot-codegen). Skipping those is sound, since the
+    /// callers only run on a `RawGd` that already holds a strong-ref. Also covers `T=Object` with a dynamically ref-counted object.
     ///
     /// # Safety
-    /// Caller must guarantee that `T` (statically) inherits from `RefCounted`.
-    pub(crate) unsafe fn with_ref_counted_unchecked<R>(
-        &self,
-        apply: impl FnOnce(&mut classes::RefCounted) -> R,
-    ) -> R {
-        let cached_rtti = self
-            .cached_rtti
-            .as_ref()
-            .map(|rtti| ObjectRtti::of::<classes::RefCounted>(rtti.instance_id()));
+    /// Caller must guarantee that the dynamic object is ref-counted, and that `self` is non-null and a strong reference.
+    unsafe fn as_ref_counted(&self) -> &classes::RefCounted {
+        // SAFETY: layout reasoning as in as_upcast_ref(); RefCounted is an engine class.
+        unsafe { std::mem::transmute::<&Self, &classes::RefCounted>(self) }
+    }
 
-        // Note: caller guarantees T: Inherits<RefCounted>. `ManuallyDrop` keeps the refcount balanced when `borrow` goes out of scope.
-        let raw = RawGd::<classes::RefCounted> {
-            obj: self.obj.cast(),
-            cached_rtti,
-            cached_storage_ptr: InstanceCache::null(),
-        };
+    /// # Safety
+    /// See [`as_ref_counted()`][Self::as_ref_counted].
+    unsafe fn as_ref_counted_mut(&mut self) -> &mut classes::RefCounted {
+        // SAFETY: layout reasoning as in as_upcast_mut(); RefCounted is an engine class.
+        unsafe { std::mem::transmute::<&mut Self, &mut classes::RefCounted>(self) }
+    }
 
-        let mut borrow = std::mem::ManuallyDrop::new(raw);
-        apply(borrow.as_target_mut())
+    /// Whether this object is non-null and ref-counted, i.e. the `refc_*` operations below have an effect.
+    ///
+    /// For `T=Object` this is a runtime query; for all other classes it's known statically and the branch compiles away.
+    fn is_ref_counted(&self) -> bool {
+        !self.is_null() && T::DynMemory::is_ref_counted(self) == Some(true)
+    }
+
+    /// Sets the reference count to 1, when this `RawGd` becomes the object's first ref; see Godot's `RefCounted::init_ref()`.
+    ///
+    /// Use [`refc_inc()`][Self::refc_inc] instead if the object is already referenced.
+    ///
+    /// No-op if `T` is not ref-counted. Panics if the object is already being destroyed (Godot's `bool` return is asserted).
+    fn refc_init(&mut self) {
+        if !self.is_ref_counted() {
+            return;
+        }
+
+        out!("  RawGd::refc_init: {self:?}");
+
+        // SAFETY: object is ref-counted, as checked above.
+        let success = unsafe { self.as_ref_counted_mut().init_ref() };
+        assert!(success, "RefCounted::init_ref() failed");
+    }
+
+    /// Increments the reference count, for objects which are already referenced.
+    ///
+    /// No-op if `T` is not ref-counted.
+    pub(crate) fn refc_inc(&mut self) {
+        if !self.is_ref_counted() {
+            return;
+        }
+
+        out!("  RawGd::refc_inc:  {self:?}");
+
+        // SAFETY: object is ref-counted, as checked above.
+        let success = unsafe { self.as_ref_counted_mut().reference() };
+        assert!(success, "RefCounted::reference() failed");
+    }
+
+    /// Decrements the reference count. Returns `true` if the count hit 0 and the object can be safely freed.
+    ///
+    /// No-op returning `false` if `T` is not ref-counted. A script can override `unreference()`, so `false` is also possible at count 0.
+    ///
+    /// # Safety
+    /// If the object is ref-counted, then the reference count must either be incremented before it hits 0, or some [`Gd`] referencing
+    /// this object must be forgotten.
+    unsafe fn refc_dec(&mut self) -> bool {
+        if !self.is_ref_counted() {
+            return false;
+        }
+
+        out!("  RawGd::refc_dec:  {self:?}");
+
+        // SAFETY: object is ref-counted, as checked above.
+        let is_last = unsafe { self.as_ref_counted_mut().unreference() };
+        out!("  +-- was last={is_last}");
+        is_last
     }
 
     /// Enables outer `Gd` APIs or bypasses additional null checks, in cases where `RawGd` is guaranteed non-null.
@@ -382,12 +394,12 @@ impl<T: GodotClass> RawGd<T> {
     ///
     /// # Panics
     /// If validation fails.
-    #[cfg(safeguards_balanced)]
+    #[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
     pub(crate) fn check_rtti(&self, method_name: &'static str) {
         let call_ctx = CallContext::gd::<T>(method_name);
 
         // Type check (strict only).
-        #[cfg(safeguards_strict)]
+        #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
         self.check_dynamic_type(&call_ctx);
 
         // SAFETY: check_rtti() is only called for non-null pointers.
@@ -397,7 +409,7 @@ impl<T: GodotClass> RawGd<T> {
         classes::ensure_object_alive(instance_id, self.obj_sys(), &call_ctx);
     }
 
-    #[cfg(not(safeguards_balanced))]
+    #[cfg(not(safeguards_balanced))] #[cfg_attr(published_docs, doc(cfg(not(safeguards_balanced))))]
     pub(crate) fn check_rtti(&self, _method_name: &'static str) {
         // Disengaged level: no-op.
     }
@@ -406,7 +418,7 @@ impl<T: GodotClass> RawGd<T> {
     ///
     /// Used in specific scenarios like `Gd<T>::free()` where we need type validation
     /// but the object may already be dead. This is an internal helper for `check_rtti()`.
-    #[cfg(safeguards_strict)]
+    #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
     #[inline]
     pub(crate) fn check_dynamic_type(&self, call_ctx: &CallContext<'static>) {
         assert!(
@@ -440,6 +452,27 @@ impl<T: GodotClass> RawGd<T> {
         T: super::Inherits<crate::classes::ScriptLanguage>,
     {
         self.obj.cast()
+    }
+}
+
+impl<T> RawGd<T>
+where
+    T: GodotClass + Bounds<Memory = bounds::MemRefCounted>,
+{
+    /// Returns the reference count.
+    ///
+    /// Needs no runtime check, unlike the other ref-count operations: `T` is statically ref-counted, and `Gd` upholds non-nullness.
+    pub(crate) fn ref_count(&self) -> usize {
+        sys::strict_assert!(
+            !self.is_null(),
+            "RawGd::ref_count() called on null pointer; this is UB"
+        );
+
+        // SAFETY: Memory=MemRefCounted statically guarantees T inherits RefCounted.
+        let ref_count = unsafe { self.as_ref_counted().get_reference_count() };
+
+        // TODO find a safer cast alternative, e.g. num-traits crate with ToPrimitive (Debug) + AsPrimitive (Release).
+        ref_count as usize
     }
 }
 
@@ -503,7 +536,9 @@ where
         // Potential issue is a concurrent free() in multi-threaded access; but that would need to be guarded against inside free().
         unsafe {
             let binding = self.resolve_instance_ptr();
-            sys::ptr_then(binding, |binding| crate::private::as_storage::<T>(binding))
+            sys::ptr_then(binding, |binding| {
+                crate::private::as_weak_storage::<T>(binding)
+            })
         }
     }
 
@@ -545,7 +580,7 @@ where
 
         let ptr: sys::GDExtensionClassInstancePtr = binding.cast();
 
-        #[cfg(safeguards_strict)]
+        #[cfg(safeguards_strict)] #[cfg_attr(published_docs, doc(cfg(safeguards_strict)))]
         crate::classes::ensure_binding_not_null::<T>(ptr);
 
         self.cached_storage_ptr.set(ptr);
@@ -635,9 +670,9 @@ where
 
     fn adjust_refcount_on_ptrcall_return(&mut self) {
         // Static type not ref-counted -> is Object, Node etc -> possibly needs incrementing refcount.
-        // maybe_inc_ref() is a no-op for Node etc.
+        // refc_inc() is a no-op for Node etc.
         if !<T::Memory as Memory>::IS_REF_COUNTED {
-            T::DynMemory::maybe_inc_ref(self);
+            self.refc_inc();
         }
     }
 }
@@ -742,7 +777,7 @@ impl<T: GodotClass> Drop for RawGd<T> {
 
         // SAFETY: This `Gd` won't be dropped again after this.
         // If destruction is triggered by Godot, Storage already knows about it, no need to notify it
-        let is_last = unsafe { T::DynMemory::maybe_dec_ref(self) }; // may drop
+        let is_last = unsafe { self.refc_dec() }; // may drop
         if is_last {
             unsafe {
                 interface_fn!(object_destroy)(self.obj_sys());
@@ -807,6 +842,13 @@ impl ValidatedObject {
         Self {
             object_ptr: raw_gd.obj_sys(),
         }
+    }
+
+    /// For ref-counted objects, liveness check is not needed; strong ref (RawGd) keeps Godot instance alive.
+    #[doc(hidden)]
+    #[inline]
+    pub fn unvalidated(object_ptr: sys::GDExtensionObjectPtr) -> Self {
+        Self { object_ptr }
     }
 
     /// Extracts the object pointer from an `Option<ValidatedObject>`.

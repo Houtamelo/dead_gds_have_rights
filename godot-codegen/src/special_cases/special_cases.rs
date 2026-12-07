@@ -29,8 +29,7 @@
 
 use std::borrow::Cow;
 
-use proc_macro2::{Ident, TokenStream};
-use quote::quote;
+use proc_macro2::Ident;
 
 use crate::Context;
 use crate::conv::to_enum_type_uncached;
@@ -77,6 +76,11 @@ pub fn is_class_method_deleted(class_name: &TyName, method: &JsonClassMethod, ct
         // Removed in https://github.com/godotengine/godot/pull/98566
         | ("VisualShader", "set_graph_offset")
         | ("VisualShader", "get_graph_offset")
+
+        // Removed in https://github.com/godotengine/godot/pull/114533 (Godot 4.8).
+        | ("GDScriptTextDocument", "codeLens")
+        | ("GDScriptTextDocument", "colorPresentation")
+        | ("GDScriptTextDocument", "foldingRange")
         => true,
 
         // Thread APIs
@@ -149,12 +153,12 @@ pub(super) fn is_godot_type_deleted(godot_ty: &str) -> bool {
 
     // OpenXR has not been available for "macos" before 4.2 (now no longer supported by godot-rust).
     // See e.g. https://github.com/GodotVR/godot-xr-tools/issues/479.
-    // OpenXR is also not available on iOS and Web: https://github.com/godotengine/godot/blob/13ba673c42951fd7cfa6fd8a7f25ede7e9ad92bb/modules/openxr/config.py#L2
+    // OpenXR is also not available on iOS, visionOS and Web: https://github.com/godotengine/godot/blob/13ba673c42951fd7cfa6fd8a7f25ede7e9ad92bb/modules/openxr/config.py#L2
     // Do not hardcode a list of OpenXR classes, as more may be added in future Godot versions; instead use prefix.
     if godot_ty.starts_with("OpenXR") {
         let target_os = std::env::var("CARGO_CFG_TARGET_OS");
         match target_os.as_deref() {
-            Ok("ios") | Ok("emscripten") => return true,
+            Ok("ios") | Ok("visionos") | Ok("emscripten") => return true,
             _ => {}
         }
     }
@@ -437,6 +441,20 @@ pub fn is_method_private(class_or_builtin_ty: &TyName, godot_method_name: &str) 
         | ("RefCounted", "init_ref")
         | ("RefCounted", "reference")
         | ("RefCounted", "unreference")
+
+        => true, _ => false
+    }
+}
+
+/// Methods whose object pointer is passed to the engine without the usual liveness check.
+// TODO(v0.6): extend to all RefCounted (and derived) methods.
+#[rustfmt::skip]
+pub fn is_class_method_unvalidated(class_ty: &TyName, godot_method_name: &str) -> bool {
+    match (class_ty.godot_ty.as_str(), godot_method_name) {
+        | ("RefCounted", "init_ref")
+        | ("RefCounted", "reference")
+        | ("RefCounted", "unreference")
+        | ("RefCounted", "get_reference_count")
 
         => true, _ => false
     }
@@ -845,7 +863,7 @@ pub fn is_builtin_type_deleted(class_name: &TyName) -> bool {
 
 /// True if `int`, `float`, `bool`, ...
 pub fn is_builtin_type_scalar(name: &str) -> bool {
-    name.chars().next().unwrap().is_ascii_lowercase()
+    name.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
 #[rustfmt::skip]
@@ -989,7 +1007,7 @@ pub fn get_utility_fn_extra_docs(function_name: &str) -> Option<&'static str> {
     Some(docs)
 }
 
-#[cfg(before_api = "4.4")]
+#[cfg(before_api = "4.4")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.4")))]
 pub fn is_virtual_method_required(class_name: &TyName, godot_method_name: &str) -> bool {
     // Do not call is_derived_virtual_method_required() here; that is handled in virtual_traits.rs.
 
@@ -1246,7 +1264,7 @@ pub fn classify_codegen_level(class_name: &str) -> Option<ClassCodegenLevel> {
     let level = match class_name {
         // See register_core_types() in https://github.com/godotengine/godot/blob/master/core/register_core_types.cpp,
         // which is called before Core level is initialized. Only a small list is promoted to Core; carefully evaluate if more are added.
-        | "Object" | "RefCounted" | "Resource" | "MainLoop" | "GDExtension"
+        | "Object" | "RefCounted" | "Resource" | "MainLoop" | "GDExtension" | "GodotInstance"
         => ClassCodegenLevel::Core,
 
         // See register_early_core_singletons() in https://github.com/godotengine/godot/blob/master/core/register_core_types.cpp,
@@ -1327,15 +1345,6 @@ pub fn get_global_enum_module_path(enum_name: &str) -> &'static str {
         // Godot's JSON spells `VariantType` as `Variant.Type`; accept both since callers may pass either form.
         "Corner" | "EulerOrder" | "Side" | "VariantType" | "Variant.Type" => "crate::builtin",
         _ => "crate::global",
-    }
-}
-
-/// Returns the Rust module path of a global Godot enum (instead of `crate::global::EnumName`).
-pub fn get_global_enum_rust_path(enum_name: &str) -> TokenStream {
-    match get_global_enum_module_path(enum_name) {
-        "crate::registry::info" => quote! { crate::registry::info },
-        "crate::builtin" => quote! { crate::builtin },
-        _ => quote! { crate::global },
     }
 }
 

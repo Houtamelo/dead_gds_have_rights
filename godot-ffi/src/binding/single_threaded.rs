@@ -41,7 +41,7 @@ impl BindingStorage {
     /// Returns whether the binding storage has already been initialized.
     ///
     /// It is recommended to use this function for that purpose as the field to check varies depending on the compilation target.
-    fn initialized(&self) -> bool {
+    fn is_initialized_atomic(&self) -> bool {
         self.initialized.load(Ordering::Acquire)
     }
 
@@ -57,7 +57,7 @@ impl BindingStorage {
         // in which case we can tell that the storage has been initialized, and we don't access `binding`.
         let storage = unsafe { Self::storage() };
 
-        assert!(!storage.initialized(), "already initialized");
+        assert!(!storage.is_initialized_atomic(), "already initialized");
 
         // SAFETY: We are the first thread to set this binding (possibly after deinitialize), as otherwise the above assert would fail. We also
         // know initialize() is not called concurrently with anything else that can call another method on the binding, since this method is
@@ -81,7 +81,7 @@ impl BindingStorage {
         let storage = unsafe { Self::storage() };
 
         assert!(
-            storage.initialized(),
+            storage.is_initialized_atomic(),
             "deinitialize without prior initialize"
         );
 
@@ -106,8 +106,8 @@ impl BindingStorage {
 
         // Live check: passes in ~100% of real calls. Compiled out under the disengaged safety profile, recovering unchecked speed for users who
         // promise the invariant. The actual check lives in a standalone function so it can be unit-tested without a real binding.
-        #[cfg(safeguards_balanced)]
-        assert_binding_live(&storage.initialized);
+        #[cfg(safeguards_balanced)] #[cfg_attr(published_docs, doc(cfg(safeguards_balanced)))]
+        super::assert_binding_live(&storage.initialized);
 
         // SAFETY: Per the safety contract the binding is initialized, so the cell holds a value.
         unsafe { storage.binding.get_unchecked() }
@@ -117,31 +117,36 @@ impl BindingStorage {
         // SAFETY: We don't access the binding.
         let storage = unsafe { Self::storage() };
 
-        storage.initialized()
+        storage.is_initialized_atomic()
     }
 
     /// Asserts that the caller is on the main thread. Used by the restricted accessor (`sys::on_main()`) for FFI functions that touch
     /// engine/scene state; thread-safe functions skip this.
+    ///
+    /// Only enabled with balanced+ safeguards and for threaded Wasm. In `wasm_nothreads` there's only one thread -> no check needed.
+    #[inline(always)] // Runs on every FFI call. Failure path now outlined -> remaining body = load + predicted branch.
     pub(super) fn ensure_main_thread() {
-        // Check that we're on the main thread. Only enabled with balanced+ safeguards and, for Wasm, in threaded builds.
-        // In wasm_nothreads, there's only one thread, so no check is needed.
-        #[cfg(all(safeguards_balanced, not(wasm_nothreads)))]
+        #[cfg(all(safeguards_balanced, not(wasm_nothreads)))] #[cfg_attr(published_docs, doc(cfg(all(safeguards_balanced, not(wasm_nothreads)))))]
         if !crate::is_main_thread() {
-            // If a binding is accessed the first time, this will panic and start unwinding. It can then happen that during unwinding,
-            // another FFI call happens (e.g. Godot destructor), which would cause immediate abort, swallowing the error message.
-            // Thus check if a panic is already in progress.
+            #[cold]
+            #[inline(never)] // Outlined error path.
+            fn report_wrong_thread() {
+                // If a binding is accessed for 1st time, this will panic and start unwinding. During unwinding, another FFI call may happen
+                // (e.g. Godot destructor), which aborts and swallows the message -- so if a panic is already in progress, only print.
+                if std::thread::panicking() {
+                    eprintln!(
+                        "ERROR: Attempted to access binding from different thread than main thread; this is UB.\n\
+                        Cannot panic because panic unwind is already in progress. Please check surrounding messages to fix the bug."
+                    );
+                } else {
+                    panic!(
+                        "attempted to access binding from different thread than main thread; \
+                        this is UB - use the \"experimental-threads\" feature."
+                    )
+                }
+            }
 
-            if std::thread::panicking() {
-                eprintln!(
-                    "ERROR: Attempted to access binding from different thread than main thread; this is UB.\n\
-                    Cannot panic because panic unwind is already in progress. Please check surrounding messages to fix the bug."
-                );
-            } else {
-                panic!(
-                    "attempted to access binding from different thread than main thread; \
-                    this is UB - use the \"experimental-threads\" feature."
-                )
-            };
+            report_wrong_thread();
         }
     }
 }
@@ -150,57 +155,3 @@ impl BindingStorage {
 unsafe impl Sync for BindingStorage {}
 // SAFETY: We ensure that `binding` is only ever accessed from the same thread that initialized it.
 unsafe impl Send for BindingStorage {}
-
-/// Panics if the binding is not currently live, turning before-init / after-deinit access into a clean error instead of UB.
-///
-/// Standalone (not a method) so it can be unit-tested against a hand-made `AtomicBool` without a real binding behind it.
-#[cfg(safeguards_balanced)]
-#[inline(always)]
-fn assert_binding_live(initialized: &AtomicBool) {
-    if !initialized.load(Ordering::Acquire) {
-        not_live_panic();
-    }
-}
-
-/// Failure path for the live check; separated out and marked cold so the hot path stays a predicted-not-taken branch.
-#[cfg(safeguards_balanced)]
-#[cold]
-#[inline(never)]
-fn not_live_panic() -> ! {
-    panic!(
-        "Godot binding accessed before initialization or after deinitialization. \
-        This typically means a `#[ctor]`/`#[dtor]` constructor, a library destructor, or a leftover user thread touched the Godot API \
-        outside the engine's load/unload window."
-    )
-}
-
-#[cfg(all(test, safeguards_balanced))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn live_check_passes_when_initialized() {
-        // Must not panic.
-        assert_binding_live(&AtomicBool::new(true));
-    }
-
-    #[test]
-    #[should_panic(expected = "accessed before initialization or after deinitialization")]
-    fn live_check_panics_when_not_initialized() {
-        assert_binding_live(&AtomicBool::new(false));
-    }
-}
-
-// ----------------------------------------------------------------------------------------------------------------------------------------------
-
-pub struct GdextConfig {
-    pub tool_only_in_editor: bool,
-}
-
-impl GdextConfig {
-    pub fn new(tool_only_in_editor: bool) -> Self {
-        Self {
-            tool_only_in_editor,
-        }
-    }
-}

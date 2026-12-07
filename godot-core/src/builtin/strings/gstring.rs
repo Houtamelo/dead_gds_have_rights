@@ -250,8 +250,7 @@ impl GString {
         unsafe { self.move_return_ptr(dst, sys::PtrcallType::Standard) };
     }
 
-    #[doc(hidden)]
-    pub fn as_inner(&self) -> inner::InnerString<'_> {
+    pub(crate) fn as_inner(&self) -> inner::InnerString<'_> {
         inner::InnerString::from_outer(self)
     }
 }
@@ -402,7 +401,7 @@ impl From<&NodePath> for GString {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(feature = "serde")] #[cfg_attr(published_docs, doc(cfg(feature = "serde")))]
 mod serialize {
     use std::fmt::Formatter;
 

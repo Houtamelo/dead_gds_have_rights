@@ -19,18 +19,18 @@
 // querying a handful of core functions, and then a non-null model for the full interface, once initialized.
 
 use crate as sys;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(target_family = "wasm"))] #[cfg_attr(published_docs, doc(cfg(not(target_family = "wasm"))))]
 use crate::toolbox::read_version_string;
 
 // In WebAssembly, function references and data pointers live in different memory spaces, so trying to read the "memory"
 // at a function pointer (an index into a table) to heuristically determine which API we have (as is done below) won't work.
-#[cfg(target_family = "wasm")]
+#[cfg(target_family = "wasm")] #[cfg_attr(published_docs, doc(cfg(target_family = "wasm")))]
 pub fn ensure_static_runtime_compatibility(
     _get_proc_address: sys::GDExtensionInterfaceGetProcAddress,
 ) {
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(target_family = "wasm"))] #[cfg_attr(published_docs, doc(cfg(not(target_family = "wasm"))))]
 pub fn ensure_static_runtime_compatibility(
     get_proc_address: sys::GDExtensionInterfaceGetProcAddress,
 ) {
@@ -157,7 +157,7 @@ unsafe fn fetch_version<V>(
 pub(crate) unsafe fn runtime_version(
     get_proc_address: GetProcAddress,
 ) -> (sys::GDExtensionGodotVersion, bool) {
-    // Try get_godot_version first (available in all versions, unless Godot built with deprecated features).
+    // Try get_godot_version first (absent only if Godot was built with `deprecated=no`).
 
     // SAFETY: `get_proc_address` is valid, function has signature fn(*mut GDExtensionGodotVersion).
     let version1: Option<sys::GDExtensionGodotVersion> =

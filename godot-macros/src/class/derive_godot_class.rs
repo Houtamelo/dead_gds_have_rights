@@ -140,7 +140,7 @@ pub fn derive_godot_class(item: venial::Item) -> ParseResult<TokenStream> {
             is_instantiable = false;
 
             // Workaround for https://github.com/godot-rust/gdext/issues/874 before Godot 4.5.
-            #[cfg(before_api = "4.5")]
+            #[cfg(before_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(before_api = "4.5")))]
             modifiers.push(quote! { with_generated_no_default::<#class_name> });
         }
     };
@@ -264,7 +264,12 @@ fn make_with_base_impl(base_field: &Option<Field>, class_name: &Ident) -> TokenS
 fn make_singleton_impl(class_name: &Ident) -> (TokenStream, TokenStream) {
     (
         quote! {
-            impl ::godot::obj::UserSingleton for #class_name {}
+            impl ::godot::obj::UserSingleton for #class_name {
+                fn __singleton_cache() -> Option<&'static ::godot::private::SingletonCache> {
+                    static CACHE: ::godot::private::SingletonCache = ::godot::private::SingletonCache::new();
+                    Some(&CACHE)
+                }
+            }
         },
         quote! {
             const INIT_LEVEL: ::godot::init::InitLevel = ::godot::init::InitLevel::Scene;
@@ -407,7 +412,8 @@ impl ClassAttributes {
 
 fn make_godot_init_impl(class_name: &Ident, fields: &Fields) -> TokenStream {
     let base_init = if let Some(Field { name, ty, .. }) = &fields.base_field {
-        quote_spanned! { ty.span()=> #name: base, }
+        // Do not name `base` to avoid tripping clippy::redundant_field_names when resulting user code is { base: base, ... }.
+        quote_spanned! { ty.span()=> #name: base_param, }
     } else {
         TokenStream::new()
     };
@@ -427,7 +433,7 @@ fn make_godot_init_impl(class_name: &Ident, fields: &Fields) -> TokenStream {
     quote! {
         #[allow(clippy::redundant_field_names)]
         impl ::godot::obj::cap::GodotDefault for #class_name {
-            fn __godot_user_init(base: ::godot::obj::Base<<#class_name as ::godot::obj::GodotClass>::Base>) -> Self {
+            fn __godot_user_init(base_param: ::godot::obj::Base<<#class_name as ::godot::obj::GodotClass>::Base>) -> Self {
                 Self {
                     #( #rest_init )*
                     #base_init
@@ -473,7 +479,7 @@ fn make_oneditor_panic_inits(class_name: &Ident, all_fields: &[Field]) -> TokenS
             let field_name_str = field.to_string();
 
             quote! {
-                if this.#field.is_invalid() {
+                if this.#field.__is_invalid() {
                     uninitialized_fields.push(#field_name_str);
                 }
             }
@@ -516,10 +522,10 @@ fn make_user_class_impl(
     is_tool: bool,
     all_fields: &[Field],
 ) -> (TokenStream, bool) {
-    #[cfg(feature = "codegen-full")]
+    #[cfg(feature = "codegen-full")] #[cfg_attr(published_docs, doc(cfg(feature = "codegen-full")))]
     let rpc_registrations =
         quote! { ::godot::register::private::auto_register_rpcs::<#class_name>(self); };
-    #[cfg(not(feature = "codegen-full"))]
+    #[cfg(not(feature = "codegen-full"))] #[cfg_attr(published_docs, doc(cfg(not(feature = "codegen-full"))))]
     let rpc_registrations = TokenStream::new();
 
     let onready_inits = make_onready_init(all_fields);

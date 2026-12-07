@@ -405,8 +405,7 @@ impl AnyArray {
 
     /// # Safety
     /// Must not be used for any "input" operations, moving elements into the array -- this would break covariance.
-    #[doc(hidden)]
-    pub unsafe fn as_inner_mut(&self) -> inner::InnerArray<'_> {
+    pub(crate) unsafe fn as_inner_mut(&self) -> inner::InnerArray<'_> {
         inner::InnerArray::from_outer_typed(&self.array)
     }
 
@@ -517,7 +516,9 @@ impl Clone for AnyArray {
 // Only implement for untyped arrays; typed arrays cannot be nested in Godot.
 impl meta::sealed::Sealed for AnyArray {}
 
-impl Element for AnyArray {}
+impl Element for AnyArray {
+    const USE_GODOT_DEFAULT: bool = true;
+}
 
 impl GodotConvert for AnyArray {
     type Via = Self;

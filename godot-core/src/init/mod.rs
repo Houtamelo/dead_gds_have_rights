@@ -5,7 +5,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fmt::Display;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use godot_ffi as sys;
 use sys::GodotFfi;
@@ -15,7 +16,7 @@ use crate::obj::{GodotClass, Singleton};
 use crate::{classes, out};
 
 mod reexport_pub {
-    #[cfg(not(wasm_nothreads))]
+    #[cfg(not(wasm_nothreads))] #[cfg_attr(published_docs, doc(cfg(not(wasm_nothreads))))]
     pub use super::sys::main_thread_id;
     pub use super::sys::{GdextBuild, InitStage, is_main_thread};
 }
@@ -41,6 +42,28 @@ pub fn is_class_available<T: GodotClass>() -> bool {
     CURRENT_INIT_LEVEL
         .load()
         .is_some_and(|level| T::INIT_LEVEL <= level)
+}
+
+/// Returns the init level currently loaded, or `None` if bindings are not (yet/anymore) at a known level.
+pub(crate) fn current_init_level() -> Option<InitLevel> {
+    CURRENT_INIT_LEVEL.load()
+}
+
+/// Counter bumped on each full deinitialization, used to invalidate caches that hold pointers from a previous init cycle.
+///
+/// A full deinit/reinit within the same library load would otherwise let a level-gated cache serve a stale pointer (same level, new
+/// instance). Comparing the cached generation against this one structurally rejects that.
+pub(crate) fn singleton_cache_generation() -> u64 {
+    SINGLETON_CACHE_GENERATION.load(Ordering::Acquire)
+}
+
+/// Test-only: bump the singleton-cache generation, forcing every singleton cache to miss on its next access (re-fetch via the slow path).
+///
+/// Mirrors what a full Core deinit does, letting itests exercise the uncached path on demand without a real deinit/reinit cycle.
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
+#[doc(hidden)]
+pub fn __invalidate_singleton_caches() {
+    SINGLETON_CACHE_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Return whether a certain singleton can currently be retrieved from Godot.
@@ -83,43 +106,49 @@ use crate::signal::prune_stored_signal_connections;
 
 static CURRENT_INIT_LEVEL: sys::AtomicEnum<Option<InitLevel>> = sys::AtomicEnum::default();
 
+/// See [`singleton_cache_generation()`]. Bumped once per full deinit (lowest level unloaded).
+static SINGLETON_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 #[repr(C)]
 struct InitUserData {
     library: sys::GDExtensionClassLibraryPtr,
-    #[cfg(since_api = "4.5")]
+    #[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
     main_loop_callbacks: sys::GDExtensionMainLoopCallbacks,
 }
 
-#[cfg(since_api = "4.5")]
+#[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
 unsafe extern "C" fn startup_func<E: ExtensionLibrary>() {
-    let ctx = || "ExtensionLibrary::on_stage_init(MainLoop)".to_string();
+    let ctx = "ExtensionLibrary::on_stage_init(MainLoop)";
 
-    swallow_panics(ctx, || {
+    swallow_panics(&ctx, || {
         E::on_stage_init(InitStage::MainLoop);
     });
 
     // Now that editor UI is ready, display all warnings/error collected so far.
     sys::print_deferred_startup_messages();
+
+    // If any of the errors were fatal, exit here.
+    abort_if_startup_fatal();
 }
 
-#[cfg(since_api = "4.5")]
+#[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
 unsafe extern "C" fn frame_func<E: ExtensionLibrary>() {
-    let ctx = || "ExtensionLibrary::on_main_loop_frame()".to_string();
+    let ctx = "ExtensionLibrary::on_main_loop_frame()";
 
-    swallow_panics(ctx, || {
+    swallow_panics(&ctx, || {
         E::on_main_loop_frame();
     });
 }
 
-#[cfg(since_api = "4.5")]
+#[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
 unsafe extern "C" fn shutdown_func<E: ExtensionLibrary>() {
     // The main loop (SceneTree) is being torn down. Mark the async runtime as exiting, so a signal future whose object is freed during teardown
     // is left suspended (and dropped in cleanup()) instead of being woken into a spurious panic. See `async_runtime::is_engine_exiting()`.
     crate::task::mark_engine_exiting();
 
-    let ctx = || "ExtensionLibrary::on_stage_deinit(MainLoop)".to_string();
+    let ctx = "ExtensionLibrary::on_stage_deinit(MainLoop)";
 
-    swallow_panics(ctx, || {
+    swallow_panics(&ctx, || {
         E::on_stage_deinit(InitStage::MainLoop);
     });
 }
@@ -134,7 +163,7 @@ pub unsafe fn __gdext_load_library<E: ExtensionLibrary>(
         // Make sure the first thing we do is check whether hot reloading should be enabled or not. This is to ensure that if we do anything to
         // cause TLS-destructors to run then we have a setting already for how to deal with them. Otherwise, this could cause the default
         // behavior to kick in and disable hot reloading.
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "linux")] #[cfg_attr(published_docs, doc(cfg(target_os = "linux")))]
         sys::linux_reload_workaround::default_set_hot_reload();
 
         let tool_only_in_editor = match E::editor_run_behavior() {
@@ -149,16 +178,7 @@ pub unsafe fn __gdext_load_library<E: ExtensionLibrary>(
             sys::initialize(get_proc_address, library, config);
         }
 
-        // With experimental-features enabled, we can always print panics to godot_print!
-        #[cfg(feature = "experimental-threads")]
-        crate::private::set_gdext_hook(|| true);
-
-        // Without experimental-features enabled, we can only print panics with godot_print! if the panic occurs on the main (Godot) thread.
-        #[cfg(not(feature = "experimental-threads"))]
-        {
-            let main_thread = std::thread::current().id();
-            crate::private::set_gdext_hook(move || std::thread::current().id() == main_thread);
-        }
+        crate::private::install_godot_rust_hook();
 
         // Currently no way to express failure; could be exposed to E if necessary.
         // No early exit, unclear if Godot still requires output parameters to be set.
@@ -166,7 +186,7 @@ pub unsafe fn __gdext_load_library<E: ExtensionLibrary>(
         // Leak the userdata. It will be dropped in core level deinitialization.
         let userdata = Box::into_raw(Box::new(InitUserData {
             library,
-            #[cfg(since_api = "4.5")]
+            #[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
             main_loop_callbacks: sys::GDExtensionMainLoopCallbacks {
                 startup_func: Some(startup_func::<E>),
                 frame_func: Some(frame_func::<E>),
@@ -207,7 +227,7 @@ unsafe extern "C" fn ffi_initialize_layer<E: ExtensionLibrary>(
     unsafe {
         let userdata = userdata.cast::<InitUserData>().as_ref().unwrap();
         let level = InitLevel::from_sys(init_level);
-        let ctx = || format!("ExtensionLibrary::on_stage_init({level:?})");
+        let ctx = format!("ExtensionLibrary::on_stage_init({level:?})");
 
         fn try_load<E: ExtensionLibrary>(level: InitLevel, userdata: &InitUserData) {
             // Workaround for https://github.com/godot-rust/gdext/issues/629:
@@ -232,7 +252,7 @@ unsafe extern "C" fn ffi_initialize_layer<E: ExtensionLibrary>(
         }
 
         // TODO consider crashing if gdext init fails.
-        swallow_panics(ctx, || {
+        swallow_panics(&ctx, || {
             try_load::<E>(level, userdata);
         });
     }
@@ -244,9 +264,9 @@ unsafe extern "C" fn ffi_deinitialize_layer<E: ExtensionLibrary>(
 ) {
     unsafe {
         let level = InitLevel::from_sys(init_level);
-        let ctx = || format!("ExtensionLibrary::on_stage_deinit({level:?})");
+        let ctx = format!("ExtensionLibrary::on_stage_deinit({level:?})");
 
-        swallow_panics(ctx, || {
+        swallow_panics(&ctx, || {
             if level == InitLevel::Core {
                 // Once the CORE api is unloaded, reset the flag to initial state.
                 LEVEL_SERVERS_CORE_LOADED.store(false, Ordering::Relaxed);
@@ -286,7 +306,10 @@ unsafe fn gdext_on_level_init(level: InitLevel, _userdata: &InitUserData) {
 
     match level {
         InitLevel::Core => {
-            #[cfg(since_api = "4.5")]
+            // SAFETY: main thread, interface/binding initialized above.
+            unsafe { crate::builtin::check_layout_matches_godot() };
+
+            #[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
             unsafe {
                 sys::interface_fn!(register_main_loop_callbacks)(
                     _userdata.library,
@@ -313,7 +336,7 @@ unsafe fn gdext_on_level_init(level: InitLevel, _userdata: &InitUserData) {
             // SAFETY: On the main thread, api initialized, `Scene` was initialized above.
             unsafe { ensure_godot_features_compatible() };
 
-            #[cfg(all(since_api = "4.3", feature = "register-docs"))]
+            #[cfg(all(since_api = "4.3", feature = "register-docs"))] #[cfg_attr(published_docs, doc(cfg(all(since_api = "4.3", feature = "register-docs"))))]
             warn_docs_in_exported_build();
         }
         InitLevel::Editor => {
@@ -329,6 +352,49 @@ unsafe fn gdext_on_level_init(level: InitLevel, _userdata: &InitUserData) {
     CURRENT_INIT_LEVEL.store(Some(level));
 }
 
+/// Aborts the process if a fatal startup error was collected (depending on runtime target).
+///
+/// Behavior:
+/// - An _interactive_ editor is not aborted, so the developer can read the errors and hot-reload a fix.
+/// - A _headless_ editor (CI, `--export-release`, `--import`) has no one to read them and aborts like a game run.
+/// - A _game_ runs `SceneTree::quit()` (frames may still run with the broken class set, possibly causing follow-up errors)
+/// - A game without a `SceneTree` (e.g. a custom `MainLoop`) calls `process::exit()`.
+#[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
+fn abort_if_startup_fatal() {
+    if !sys::take_startup_fatal() {
+        return;
+    }
+
+    // Interactive editor: keep running, the developer can read the errors and hot-reload a fix.
+    if is_editor_hint() && !is_headless() {
+        return;
+    }
+
+    // Exit code within Godot's recommended 0..=125 range for `SceneTree::quit()`.
+    let exit_code = 111;
+    if let Some(main_loop) = classes::Engine::singleton().get_main_loop()
+        && let Ok(mut scene_tree) = main_loop.try_cast::<classes::SceneTree>()
+    {
+        scene_tree.quit_ex().exit_code(exit_code).done();
+    } else {
+        std::process::exit(exit_code);
+    }
+}
+
+/// Whether Godot runs without a visual display -- `--headless`, `--display-driver headless`, or an export/import run, which force it.
+#[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
+fn is_headless() -> bool {
+    // Absent singleton or a failing call -> headless. Dynamic call for minimal codegen.
+    if let Some(mut display_server) = classes::Engine::singleton().get_singleton("DisplayServer")
+        && let Ok(name) = display_server.try_call("get_name", &[])
+        && let Ok(name) = name.try_to::<GString>()
+    {
+        name == "headless"
+    } else {
+        true
+    }
+}
+
 /// Tasks needed to be done by gdext internally upon unloading an initialization level. Called after user code.
 fn gdext_on_level_deinit(level: InitLevel) {
     if level == InitLevel::Editor {
@@ -341,6 +407,9 @@ fn gdext_on_level_deinit(level: InitLevel) {
     if level == InitLevel::Core {
         // If lowest level is unloaded, call global deinitialization.
         // No business logic by itself, but ensures consistency if re-initialization (hot-reload on Linux) occurs.
+
+        // Invalidate cached singleton pointers: a later reinit would reuse the same init level but fresh instances.
+        SINGLETON_CACHE_GENERATION.fetch_add(1, Ordering::Release);
 
         crate::task::cleanup();
         crate::tools::cleanup();
@@ -369,9 +438,8 @@ const fn previous_init_level(level: InitLevel) -> Option<InitLevel> {
 }
 
 /// Catches panics without propagating them further. Prints error messages.
-fn swallow_panics<E, F>(error_context: E, code: F)
+fn swallow_panics<F>(error_context: &dyn Display, code: F)
 where
-    E: Fn() -> String,
     F: FnOnce() + std::panic::UnwindSafe,
 {
     let _ = crate::private::handle_panic(error_context, code);
@@ -564,7 +632,7 @@ pub unsafe trait ExtensionLibrary {
     ///
     /// # Panics
     /// If the overridden method panics, an error will be printed, but execution continues.
-    #[cfg(since_api = "4.5")]
+    #[cfg(since_api = "4.5")] #[cfg_attr(published_docs, doc(cfg(since_api = "4.5")))]
     fn on_main_loop_frame() {}
 }
 
@@ -659,7 +727,7 @@ unsafe fn ensure_godot_features_compatible() {
 }
 
 /// Warn once if the `register-docs` feature is compiled into an exported build (export template, not editor).
-#[cfg(all(since_api = "4.3", feature = "register-docs"))]
+#[cfg(all(since_api = "4.3", feature = "register-docs"))] #[cfg_attr(published_docs, doc(cfg(all(since_api = "4.3", feature = "register-docs"))))]
 fn warn_docs_in_exported_build() {
     // `is_editor_binary()` is populated by the Core level, so it is safe to read here. Unlike `is_editor()`, it stays true
     // during play-mode from the editor, so the warning fires only for actual export templates.

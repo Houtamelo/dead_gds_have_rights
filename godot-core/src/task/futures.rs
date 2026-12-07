@@ -62,6 +62,12 @@ impl<R: InParamTuple + IntoDynamicSend> Future for SignalFuture<R> {
         match poll_result {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(value)) => Poll::Ready(value),
+            // A freed signal object normally means a logic error -> panic. But on engine exit, the object may be freed before the
+            // engine-exiting flag is set; `SignalFutureResolver::drop` then marks the future `Dead` instead of leaving it pending. So we
+            // also check the flag here: if the engine is exiting, park silently (the runtime drops the future in `cleanup()`).
+            Poll::Ready(Err(FallibleSignalFutureError)) if crate::task::is_engine_exiting() => {
+                Poll::Pending
+            }
             Poll::Ready(Err(FallibleSignalFutureError)) => panic!(
                 "the signal object of a SignalFuture was freed, while the future was still waiting for the signal to be emitted"
             ),
@@ -98,7 +104,7 @@ impl<R: IntoDynamicSend> Clone for SignalFutureResolver<R> {
 }
 
 /// For itest to construct and test a resolver.
-#[cfg(feature = "trace")]
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
 pub fn create_test_signal_future_resolver<R: IntoDynamicSend>() -> SignalFutureResolver<R> {
     SignalFutureResolver {
         data: Arc::new(Mutex::new(SignalFutureData::default())),
@@ -334,8 +340,8 @@ impl<R: InParamTuple + IntoDynamicSend> Drop for FallibleSignalFuture<R> {
             }
         };
 
-        let context = || "FallibleSignalFuture::drop: object freed concurrently".to_string();
-        let _ = crate::private::handle_panic(context, cleanup);
+        let context = "FallibleSignalFuture::drop: object freed concurrently";
+        let _ = crate::private::handle_panic(&context, cleanup);
     }
 }
 
@@ -431,7 +437,7 @@ impl<T> ThreadConfined<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
             value: Some(value),
-            thread_id: std::thread::current().id(),
+            thread_id: sys::current_thread_id(),
         }
     }
 
@@ -447,7 +453,7 @@ impl<T> ThreadConfined<T> {
     }
 
     fn is_original_thread(&self) -> bool {
-        self.thread_id == std::thread::current().id()
+        self.thread_id == sys::current_thread_id()
     }
 }
 
@@ -560,7 +566,7 @@ macro_rules! impl_dynamic_send {
     };
 }
 
-#[cfg(test)]
+#[cfg(test)] #[cfg_attr(published_docs, doc(cfg(test)))]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

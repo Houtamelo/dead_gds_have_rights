@@ -111,7 +111,7 @@ struct SignalDetails<'a> {
     signal_name: &'a Ident,
     /// `"_my_signal"` if `is_internal`, otherwise `"my_signal"`. Used for Godot registration and `TypedSignal::extract`.
     godot_name_str: String,
-    /// `#[cfg(..)] #[cfg(..)]`
+    /// `#[cfg(..)] #[cfg_attr(published_docs, doc(cfg(..)))] #[cfg(..)]`
     signal_cfg_attrs: Vec<&'a venial::Attribute>,
     /// `///` `#[doc = ...]`
     signal_doc_attrs: Vec<&'a venial::Attribute>,
@@ -119,8 +119,6 @@ struct SignalDetails<'a> {
     individual_struct_name: Ident,
     /// Visibility, e.g. `pub(crate)`
     vis_marker: Option<venial::VisMarker>,
-    // /// Detected visibility as strongly typed enum.
-    // vis_classified: SignalVisibility,
 }
 
 impl<'a> SignalDetails<'a> {
@@ -193,7 +191,6 @@ impl<'a> SignalDetails<'a> {
             signal_doc_attrs,
             individual_struct_name,
             vis_marker: vis_marker.clone(),
-            // vis_classified,
         })
     }
 }
@@ -210,7 +207,6 @@ pub fn make_signal_registrations(
     let mut signal_registrations = Vec::new();
 
     let mut collection_api = SignalCollection::default();
-    // let mut max_visibility = SignalVisibility::Priv;
 
     for signal in signals {
         let SignalDefinition {
@@ -226,7 +222,6 @@ pub fn make_signal_registrations(
         // Type-safe signal builder API, if available.
         if *has_builder {
             collection_api.extend_with(&details);
-            // max_visibility = max_visibility.max(details.vis_classified);
         }
 
         let mut registration = make_signal_registration(&details, class_name_obj);
@@ -290,6 +285,9 @@ fn make_signal_registration(details: &SignalDetails, class_name_obj: &TokenStrea
 
             let signal_name = ::godot::builtin::StringName::from(#godot_name_str);
 
+            // Godot's registration below reports errors to stderr only; pre-check so they are visible. No-op outside safeguards_strict.
+            ::godot::private::validate_signal(#class_name_obj, &signal_name);
+
             sys::interface_fn!(classdb_register_extension_class_signal)(
                 sys::get_library(),
                 #class_name_obj.string_sys(),
@@ -338,7 +336,7 @@ impl SignalCollection {
             // visibility that exceeds the class visibility). So, we can as well declare the visibility here.
             #vis_marker fn #signal_name(&mut self) -> #individual_struct_name<'c, C> {
                 #individual_struct_name {
-                    __typed: ::godot::signal::TypedSignal::<'c, C, _>::extract(&mut self.__internal_obj, #godot_name_str)
+                    __typed: ::godot::signal::TypedSignal::<'c, C, _>::__extract(&mut self.__internal_obj, #godot_name_str)
                 }
             }
         });
@@ -452,11 +450,7 @@ fn make_signal_individual_struct(details: &SignalDetails) -> TokenStream {
 ///   * can be absent if the class declares no own #[signal]s.
 /// * individual signal types
 /// * trait impls
-fn make_signal_symbols(
-    class_name: &Ident,
-    collection_api: SignalCollection,
-    // max_visibility: SignalVisibility,
-) -> TokenStream {
+fn make_signal_symbols(class_name: &Ident, collection_api: SignalCollection) -> TokenStream {
     // Earlier implementation generated a simplified code when no #[signal] was declared: only WithSignals/WithUserSignals impl, but no own
     // collection, instead the associated type pointing to the base class. This has however some problems:
     // * Part of the reason for user-defined collection is to store UserSignalObject instead of Gd, which can store &mut self.
@@ -562,7 +556,7 @@ fn make_with_signals_impl(class_name: &Ident, collection_struct_name: &Ident) ->
             fn __signals_from_external(external: & ::godot::obj::Gd<Self>) -> Self::SignalCollection<'_, Self> {
                 Self::SignalCollection {
                     __internal_obj: Some(::godot::private::UserSignalObject::External {
-                        gd: external.clone().upcast_object()
+                        gd: external.clone().__upcast_object()
                     })
                 }
             }
@@ -604,7 +598,7 @@ fn make_upcast_deref_impl(class_name: &Ident, collection_struct_name: &Ident) ->
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(test)] #[cfg_attr(published_docs, doc(cfg(test)))]
 mod tests {
     use super::*;
 

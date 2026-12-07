@@ -75,7 +75,7 @@ pub use godot_convert::{EngineFromGodot, EngineToGodot, FromGodot, GodotConvert,
 pub use object_to_owned::ObjectToOwned;
 pub use param_tuple::{InParamTuple, OutParamTuple, ParamTuple, varcall_arg};
 pub use raw_ptr::{FfiRawPointer, RawPtr};
-#[cfg(feature = "trace")]
+#[cfg(feature = "itest")] #[cfg_attr(published_docs, doc(cfg(feature = "itest")))]
 pub use signature::trace;
 pub use signed_range::{SignedRange, wrapped};
 pub use traits::{Element, GodotImmutable, GodotType, PackedElement, element_variant_type};
@@ -88,7 +88,7 @@ pub use crate::{arg_into_owned, arg_into_ref, impl_godot_as_self};
 // Crate-local re-exports. Done like this to prevent rustfmt from mixing with public export.
 mod reexport_crate {
     pub(crate) use super::param_tuple::TupleFromGodot;
-    pub(crate) use super::signature::{CallContext, Signature, varcall_return_checked};
+    pub(crate) use super::signature::{CallContext, sig_params, varcall_return_checked};
     pub(crate) use super::traits::{
         ExtVariantType, GodotFfiVariant, GodotNullableType, ffi_variant_type,
     };

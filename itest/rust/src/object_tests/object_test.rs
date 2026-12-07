@@ -11,7 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use godot::builtin::{Array, GString, StringName, Variant, Vector3};
+use godot::builtin::{Array, GString, StringName, Variant, Vector3, vslice};
 use godot::classes::{
     Engine, FileAccess, IRefCounted, Node, Node2D, Node3D, Object, RefCounted, Resource,
     file_access,
@@ -24,7 +24,9 @@ use godot::obj::{
 use godot::register::{GodotClass, godot_api};
 use godot::sys::{self, GodotFfi, interface_fn};
 
-use crate::framework::{TestContext, create_gdscript, expect_panic, expect_panic_or_ub, itest};
+use crate::framework::{
+    TestContext, assert_debug_eq, create_gdscript, expect_panic, expect_panic_or_ub, itest,
+};
 
 // TODO:
 // * make sure that ptrcalls are used when possible (i.e. when type info available; maybe GDScript integration test)
@@ -239,10 +241,24 @@ fn object_instance_id() {
 #[itest]
 fn object_instance_id_when_freed() {
     let node: Gd<Node3D> = Node3D::new_alloc();
+    let id = node.instance_id();
+    let same = node.clone();
+    let downcast = node.clone().upcast::<Node>();
+    // Use a stable hasher to compare hashes before and after destruction.
+    let state = std::hash::RandomState::new();
+    let stable_hash = std::hash::BuildHasher::hash_one(&state, &node);
     assert!(node.is_instance_valid());
+    assert_eq!(node.instance_id_or_none(), Some(id));
 
     node.clone().free(); // destroys object without moving out of reference
     assert!(!node.is_instance_valid());
+    assert_eq!(node.instance_id(), id);
+    assert_eq!(node.instance_id_or_none(), None);
+    assert_eq!(node, same);
+    assert_eq!(std::hash::BuildHasher::hash_one(&state, &node), stable_hash);
+    assert_eq!(format!("{node}"), "{ freed obj }");
+    assert!(downcast.try_cast::<Node3D>().is_err());
+    node.free(); // Repeated free warns and returns.
 }
 
 #[itest]
@@ -336,6 +352,8 @@ fn object_user_free_during_bind() {
     );
 }
 
+// The fork only validates ToGodot arguments in debug builds; invoking this in release would pass a dangling pointer to Godot.
+#[cfg(debug_assertions)]
 #[itest]
 fn object_engine_freed_argument_passing(ctx: &TestContext) {
     let node: Gd<Node> = Node::new_alloc();
@@ -366,6 +384,7 @@ fn object_user_freed_casts() {
     });
 }
 
+#[cfg(debug_assertions)] // Same ToGodot validation boundary as object_engine_freed_argument_passing.
 #[itest]
 fn object_user_freed_argument_passing() {
     let obj = Gd::from_object(ObjPayload {});
@@ -396,7 +415,7 @@ fn object_user_dynamic_free_during_bind() {
     let mut copy = obj.clone(); // TODO clone allowed while bound?
 
     // This technically triggers UB, but in practice no one accesses the references.
-    // There is no alternative to test this, see destroy_storage() comments.
+    // There is no alternative to test this, see report_destruction_while_bound() comments.
     copy.call("free", &[]);
 
     drop(guard);
@@ -585,6 +604,14 @@ fn object_engine_convert_variant_nil() {
     expect_panic("from_variant(&nil)", || {
         Gd::<Node2D>::from_variant(&nil);
     });
+}
+
+#[itest]
+fn object_dynamic_refcount() {
+    let obj = RefCounted::new_gd().upcast::<Object>();
+
+    assert_eq!(obj.test_refcount(), Some(1));
+    assert!(format!("{obj:?}").contains("refc: 1"), "{obj:?}");
 }
 
 #[itest]
@@ -1174,10 +1201,22 @@ trait GdExtensionMethods {
     fn owned_value(self) -> i64;
     fn duplicate_handle(&self) -> Self;
     fn virtual_value(&self) -> i64;
+    fn cached_id(&self) -> i64;
+    fn add_default(&self, amount: i64) -> i64;
 }
 
 #[godot_api]
 impl GdExtensionMethods for Gd<GdExtensionPayload> {
+    #[func]
+    fn cached_id(&self) -> i64 {
+        self.instance_id().to_i64()
+    }
+
+    #[func]
+    fn add_default(&self, #[opt(default = 10)] amount: i64) -> i64 {
+        self.bind().value + amount
+    }
+
     #[func]
     fn increment(&mut self, amount: i64) -> i64 {
         let mut guard = self.bind_mut();
@@ -1237,6 +1276,24 @@ fn gd_extension_trait_methods_work_from_rust_and_godot() {
     assert_eq!(object.virtual_value(), 84);
     let value: i64 = object.call("_virtual_value", &[]).to();
     assert_eq!(value, 84);
+}
+
+#[itest]
+fn gd_extension_trait_registration_defaults_and_errors() {
+    let mut object = GdExtensionPayload::new_gd();
+    assert_eq!(object.call("add_default", &[]).to::<i64>(), 10);
+    assert_eq!(object.call("add_default", vslice![7]).to::<i64>(), 7);
+    assert!(object.try_call("increment", &[]).is_err());
+    assert!(object.try_call("increment", vslice!["wrong type"]).is_err());
+    assert!(object.try_call("increment", vslice![1, 2]).is_err());
+
+    let mut alias = object.clone();
+    let guard = alias.bind_mut();
+    assert_eq!(
+        object.call("cached_id", &[]).to::<i64>(),
+        object.instance_id().to_i64()
+    );
+    drop(guard);
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------
@@ -1303,3 +1360,65 @@ struct MultipleStructsCfg {}
 #[derive(GodotClass)]
 #[class(init, base=Object)]
 struct MultipleStructsCfg {}
+
+#[itest]
+fn object_debug_script() {
+    let mut obj = RefCounted::new_gd();
+    let id = obj.instance_id();
+
+    // `script` field is only present if a script is attached.
+    let expect_script = |obj: &Gd<RefCounted>, script: &str| {
+        let expected = format!("id: {id}, class: RefCounted{script}, refc: 1");
+        assert_debug_eq(obj, "Gd", &expected);
+    };
+
+    expect_script(&obj, "");
+
+    #[cfg(since_api = "4.3")]
+    {
+        let script = create_gdscript("class_name ObjectDebugScript\nextends RefCounted");
+        obj.set_script(&script);
+        expect_script(&obj, ", script: ObjectDebugScript");
+    }
+
+    // No class_name -> resource path.
+    let mut script = create_gdscript("extends RefCounted");
+    script.take_over_path("res://object_debug_script.gd");
+    obj.set_script(&script);
+    expect_script(&obj, r#", script: "res://object_debug_script.gd""#);
+
+    // No class_name or path -> class and ID.
+    let script = create_gdscript("extends RefCounted");
+    obj.set_script(&script);
+    expect_script(
+        &obj,
+        &format!(", script: GDScript#{}", script.instance_id()),
+    );
+}
+
+#[itest]
+fn object_debug_native_class() {
+    let script = create_gdscript(
+        r#"
+extends RefCounted
+
+func get_native_class():
+    return Object
+"#,
+    );
+
+    let mut obj = RefCounted::new_gd();
+    obj.set_script(&script);
+
+    // Returns a GDScriptNativeClass object.
+    let variant = obj.call("get_native_class", &[]);
+    let native_class = variant.to::<Gd<RefCounted>>();
+
+    // Refcount includes engine-held references, so query it rather than hardcode.
+    let id = native_class.instance_id();
+    let refc = native_class.get_reference_count();
+    let fields = format!("id: {id}, class: GDScriptNativeClass, refc: {refc}");
+
+    assert_debug_eq(&native_class, "Gd", &fields);
+    assert_debug_eq(&variant, "VariantGd", &fields);
+}
